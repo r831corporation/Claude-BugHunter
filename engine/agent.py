@@ -18,17 +18,27 @@ BURP_TOOLS = [
     "mcp__burp__send_http1_request", "mcp__burp__send_http2_request",
     "mcp__burp__get_collaborator_interactions", "mcp__burp__generate_collaborator_payload",
 ]
-SHELL_TOOLS = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)", "Bash(openssl:*)", "Bash(base64:*)"]
+# Local-only shell helpers. Network-capable commands (curl, python, wget, openssl
+# s_client, nc, etc.) are intentionally absent: agent egress is not contained by
+# AuthorizationPolicy, so run_agent stays disabled unless explicitly unsafed.
+SHELL_TOOLS = ["Bash(jq:*)", "Bash(base64:*)"]
 
 
-def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, timeout=600):
+def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, timeout=600,
+              allow_unsafe_egress=False, allow_mcp=False):
+    """Dispatch an LLM agent. DISABLED by default: agent shell/MCP egress is not
+    contained by AuthorizationPolicy. Even when explicitly enabled, network-capable
+    shell tools stay out and Burp MCP only loads on an explicit allow_mcp=True —
+    the mere existence of burp-mcp.json never enables external tools."""
+    if not allow_unsafe_egress:
+        return {"result": "", "error": "live-agents-disabled",
+                "duration_s": 0.0}
     # skills OFF by default: the eval showed they add ~0 capability but cost ~12-15k tokens/agent.
-    has_burp = os.path.exists(MCP_CONFIG)
-    config = MCP_CONFIG if has_burp else '{"mcpServers":{}}'
-    allowed_tools = SHELL_TOOLS + (BURP_TOOLS if has_burp else [])
+    use_mcp = bool(allow_mcp and os.path.exists(MCP_CONFIG))
+    config = MCP_CONFIG if use_mcp else '{"mcpServers":{}}'
+    allowed_tools = list(SHELL_TOOLS) + (BURP_TOOLS if use_mcp else [])
     cmd = ["claude", "-p", task,
            "--mcp-config", config, "--strict-mcp-config",
-           "--permission-mode", "bypassPermissions",
            "--allowedTools", " ".join(allowed_tools),
            "--max-turns", str(max_turns), "--model", model,
            "--output-format", "json"]

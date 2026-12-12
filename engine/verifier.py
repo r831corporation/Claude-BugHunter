@@ -3,7 +3,7 @@
 
 Two helpers, both **behaviour-neutral to promotion**:
 
-  capture_exchange(finding, fetch_once, scope)
+  capture_exchange(finding, scope, policy)
       Replays the finding's own request ONCE as a scope-checked, read-only GET
       and stores the real exchange (status, redacted headers, redacted+truncated
       body excerpt) in finding["exchange"]. No verdict, no severity, no confirm.
@@ -233,9 +233,11 @@ def _oracle(url, location, body):
     }
 
 
-def capture_exchange(finding, fetch_once, scope, max_body=MAX_BODY):
-    """Replay the finding's request once (read-only GET) and store the real,
-    redacted, truncated exchange. Mutates and returns `finding`. Never promotes."""
+def capture_exchange(finding, scope, policy=None, max_body=MAX_BODY):
+    """Replay the finding's request once (read-only GET) via the central transport
+    and store the real, redacted, truncated exchange. Mutates and returns
+    `finding`. Never promotes. `policy` is the AuthorizationPolicy; fetch is always
+    `default_fetch` (transport-backed) — arbitrary fetch callables are not accepted."""
     parsed = parse_get(finding.get("request", ""), finding.get("url", ""))
     if parsed is None:
         finding["exchange"] = {"skipped": "non-idempotent-request"}
@@ -247,7 +249,17 @@ def capture_exchange(finding, fetch_once, scope, max_body=MAX_BODY):
         finding["exchange"] = {"skipped": "out-of-scope", "reason": reason}
         return finding
 
-    status, headers, location, body = fetch_once(url)   # transport issues a GET only
+    status, headers, location, body, meta = default_fetch(url, policy=policy)
+    if meta.get("error") is not None or status == 0:
+        # A transport denial/failure is NOT a replayed exchange: record it as a
+        # skip so corroborate() never judges a response that was never received.
+        finding["exchange"] = {
+            "skipped": "transport-denied" if meta.get("denied") else "fetch-failed",
+            "reason": meta.get("error") or "no response",
+            "replayed": False,
+        }
+        return finding
+
     body = body or ""
     excerpt = _redact(body)[:max_body]
     finding["exchange"] = {
@@ -311,59 +323,49 @@ def corroborate(finding):
     return tag("n/a", "class not fact-checkable")
 
 
-def default_fetch(url, timeout=15):
-    """Read-only single GET, redirects NOT followed (so Location is readable).
-    Returns (status, headers, location, body). Never raises — on any error
-    returns (0, {}, None, "") so capture degrades to a skipped exchange."""
-    try:
-        import requests
-        r = requests.get(url, timeout=timeout, allow_redirects=False)
-        return (r.status_code, {k: v for k, v in r.headers.items()},
-                r.headers.get("location"), r.text[:200000])
-    except ImportError:
-        pass
-    except Exception:
-        return (0, {}, None, "")
-    import urllib.request
-    import urllib.error
+def default_fetch(url, timeout=15, policy=None):
+    """Read-only single GET via the authorized transport, redirects NOT followed
+    (so Location is readable). Returns (status, headers, location, body, meta).
 
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):
-            return None
+    `meta` distinguishes the outcomes: {"error": None} for a real HTTP response
+    (including 4xx/5xx); {"error": str, "denied": True} when AuthorizationPolicy
+    refused; {"error": str, "denied": False} for transport/exec failures. Never
+    raises — a non-HTTP outcome returns status 0 so capture degrades to a skip."""
     try:
-        opener = urllib.request.build_opener(_NoRedirect)
-        resp = opener.open(url, timeout=timeout)
-        hdrs = {k: v for k, v in resp.headers.items()}
-        return (resp.status, hdrs, hdrs.get("Location"),
-                resp.read(200000).decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        # urllib raises on every 3xx/4xx/5xx, but the response body is still on the
-        # error object. A DB error page is usually a 500 and a reflected payload is
-        # often a 404/400: dropping the body here judged those exchanges as empty
-        # (sqli/xss/lfi tagged failed) only when `requests` is not installed.
-        hdrs = {k: v for k, v in (e.headers or {}).items()}
-        try:
-            body = e.read(200000).decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        return (e.code, hdrs, hdrs.get("Location"), body)
-    except Exception:
-        return (0, {}, None, "")
+        import transport as T
+        resp = T.request(url, method="GET", timeout=timeout, max_bytes=200_000,
+                         max_redirects=0, context="verifier", policy=policy)
+        denied = resp.decision is not None and not resp.decision.allowed
+        if resp.status == 0:
+            return (0, {}, None, "",
+                    {"error": resp.error or "no response", "denied": denied})
+        return (resp.status, dict(resp.headers or {}), resp.location,
+                (resp.text or "")[:200000], {"error": None, "denied": False})
+    except Exception as e:
+        return (0, {}, None, "", {"error": str(e), "denied": False})
 
 
 def _selftest():
     class S:
         def reject_reason(self, u): return None if "target.test" in u else "oos"
-    def fx(_u): return (200, {"Set-Cookie": "sid=x"}, None, "root:x:0:0:root:/root:/bin/sh")
-    f = {"vuln_class": "lfi", "url": "http://target.test/x",
-         "request": "GET /x?f=../../etc/passwd"}
-    capture_exchange(f, fx, S())
-    corroborate(f)
-    assert f["corroboration"] == "confirmed", f
-    assert f["exchange"]["response_headers"]["Set-Cookie"] == "[REDACTED]"
-    g = {"vuln_class": "idor", "url": "http://target.test/x", "request": "POST /x"}
-    capture_exchange(g, fx, S()); corroborate(g)
-    assert g["corroboration"] == "n/a" and "verdict" not in g, g
+    global default_fetch
+    orig_fetch = default_fetch
+    def fx(_u, timeout=15, policy=None):
+        return (200, {"Set-Cookie": "sid=x"}, None,
+                "root:x:0:0:root:/root:/bin/sh", {"error": None, "denied": False})
+    default_fetch = fx
+    try:
+        f = {"vuln_class": "lfi", "url": "http://target.test/x",
+             "request": "GET /x?f=../../etc/passwd"}
+        capture_exchange(f, S())
+        corroborate(f)
+        assert f["corroboration"] == "confirmed", f
+        assert f["exchange"]["response_headers"]["Set-Cookie"] == "[REDACTED]"
+        g = {"vuln_class": "idor", "url": "http://target.test/x", "request": "POST /x"}
+        capture_exchange(g, S()); corroborate(g)
+        assert g["corroboration"] == "n/a" and "verdict" not in g, g
+    finally:
+        default_fetch = orig_fetch
     print("verifier selftest ok")
 
 

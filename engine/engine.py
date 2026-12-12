@@ -24,11 +24,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scope import Scope            # noqa: E402
 from state import Engagement       # noqa: E402
-import agent as A                  # noqa: E402
 import memory                     # noqa: E402  (autopilot ledger; import-isolated)
 import closure                    # noqa: E402  (coverage ledger / closure gate)
 import verifier                   # noqa: E402  (deterministic evidence capture + corroboration; never gates)
 import attack_metrics             # noqa: E402  (leak-proof generic metrics; opt-in, counters only)
+from authorization import AuthorizationPolicy  # noqa: E402
 
 # deterministic priority by class (impact-ish); used by rank. Keep in sync with
 # skill_map.CLASS_SKILL so every routed class gets a sensible (non-default) weight.
@@ -58,6 +58,11 @@ class Engine:
         self.scope = Scope.load(scope_path)
         state_base = os.path.join(base, ".mock") if mock else base
         self.eng = Engagement(state_base, self.scope.name)
+        self.authorization = AuthorizationPolicy(
+            scope=self.scope,
+            audit_path=os.path.join(self.eng.dir, "security-audit.jsonl"),
+            allow_intrusive=allow_intrusive,
+        )
         self.model, self.max_hunts = model, max_hunts
         self.max_turns, self.timeout, self.mock = max_turns, timeout, mock
         self.allow_intrusive = allow_intrusive
@@ -119,11 +124,9 @@ class Engine:
                                          for s in self.scope.seeds]
             self.eng.save(); self.eng.log(f"osint(mock): {len(self.eng.state['targets'])} target(s)")
             return
-        import osint as O  # subdomain/asset enum -> live-host + tech map (subfinder/assetfinder/crt.sh + curl)
-        targets = O.osint(self.scope, log=self.eng.log)
-        self.eng.state["targets"] = targets
-        self.eng.save()
-        self.eng.log(f"osint: {len(targets)} live in-scope target(s) -> recon")
+        # Live OSINT enumeration uses subprocesses/third-party sources whose
+        # egress is not contained by AuthorizationPolicy — fail closed.
+        self.eng.log("osint: disabled — subprocess/third-party egress is not contained")
 
     # ---------------- OSINT->recon bridge (opt-in --expand) ----------------
     def _expand_scope(self):
@@ -131,19 +134,9 @@ class Engine:
         and set seeds to every LIVE in-scope host so recon runs on each. Off by default — OSINT is
         a separate concern (Claude-OSINT); this just ingests its result when you want one tool to do
         it. The apex alone is usually a marketing page; the real surface is on subdomains."""
-        import osint as O
-        from urllib.parse import urlparse
-        subs = set()
-        for apex in O.enumeration_roots(self.scope):
-            subs |= O.enumerate_subdomains(apex, log=self.eng.log)
-        in_scope = [s for s in sorted(subs) if self.scope.in_scope_host(s)]
-        self.eng.log(f"expand: {len(subs)} subdomain(s) -> {len(in_scope)} in scope; probing liveness...")
-        live, _ = O.probe_hosts(in_scope, log=self.eng.log, scope=self.scope)
-        new_seeds = sorted({t["url"] for t in live if t.get("url")})
-        if new_seeds:
-            self.scope.seeds = new_seeds
-            self.eng.log(f"expand: recon will run on {len(new_seeds)} live host(s): "
-                         + ", ".join(urlparse(u).hostname for u in new_seeds[:10]))
+        # Subdomain enumeration shells out to tools and queries third-party sources;
+        # that egress is not contained by AuthorizationPolicy — fail closed.
+        self.eng.log("expand: disabled — subprocess/third-party egress is not contained")
 
     # ---------------- recon (deterministic, SPA-aware, per target) ----------------
     def recon(self):
@@ -162,15 +155,17 @@ class Engine:
         # service / tech fingerprint of the seed target(s) — per-target (NOT subdomain enum)
         seed_hosts = sorted({urlparse(s).hostname for s in self.scope.seeds if urlparse(s).hostname})
         seed_hosts = [h for h in seed_hosts if self.scope.in_scope_host(h)]   # don't probe out-of-scope seeds (#274)
-        tech, _ = O.probe_hosts(seed_hosts, log=self.eng.log, scope=self.scope)
+        tech, _ = O.probe_hosts(seed_hosts, log=self.eng.log, scope=self.scope,
+                                policy=self.authorization)
         self.eng.state["targets"] = tech
         self.eng.save()
         for t in tech:
             self.eng.log(f"recon: service {t.get('host')} [{t.get('status')}] · {', '.join(t.get('tech', [])) or 'tech?'}")
-        plat = R.platform_recon(self.scope, log=self.eng.log)        # .well-known / Firebase / OAuth / robots
-        api = R.openapi_recon(self.scope, log=self.eng.log, allow_intrusive=self.allow_intrusive)          # OpenAPI schema -> categorized + auth-sweep
-        endpoints, oos = R.spa_recon(self.scope, log=self.eng.log)   # current API endpoints + JS secrets
-        params = R.gather_params(self.scope, log=self.eng.log)       # all input parameters (gau historical)
+        plat = R.platform_recon(self.scope, log=self.eng.log, policy=self.authorization)        # .well-known / Firebase / OAuth / robots
+        api = R.openapi_recon(self.scope, log=self.eng.log, allow_intrusive=self.allow_intrusive,
+                              policy=self.authorization)          # OpenAPI schema -> categorized + auth-sweep
+        endpoints, oos = R.spa_recon(self.scope, log=self.eng.log, policy=self.authorization)   # current API endpoints + JS secrets
+        params = R.gather_params(self.scope, log=self.eng.log, policy=self.authorization)       # input parameters (historical/crawl sources disabled)
         # categorize every (endpoint | param) into its applicable attack classes, expand to work units
         expanded = list(api) + list(plat)                            # api + platform items are already categorized
         for it in endpoints:
@@ -281,6 +276,11 @@ class Engine:
     # ---------------- hunt ----------------
     def hunt(self):
         self.eng.set_phase("hunt")
+        if not self.mock:
+            # Hunt agents run curl/Burp subprocesses whose egress is not contained
+            # by AuthorizationPolicy — fail closed instead of letting them roam.
+            self.eng.log("hunt: disabled — live agents are not under egress enforcement")
+            return
         wl = self.eng.worklist()[: self.max_hunts]
         todo = []
         tech = self._tech()
@@ -325,7 +325,7 @@ class Engine:
                 # Best-effort: a capture failure must never break the hunt.
                 if not getattr(self, "mock", True):
                     try:
-                        verifier.capture_exchange(cand, verifier.default_fetch, self.scope)
+                        verifier.capture_exchange(cand, self.scope, policy=self.authorization)
                         self.eng.save()
                     except Exception as e:
                         self.eng.log(f"verifier: capture skipped ({e})")
@@ -339,38 +339,18 @@ class Engine:
     def _hunt_agent(self, it):
         if self.mock:
             return MOCK_HUNT.get((it["url"], it.get("vuln_class")), {"vulnerable": False})
-        import skill_map as SM
-        tech = sorted({t for tg in self.eng.state.get("targets", []) for t in tg.get("tech", [])})
-        skills = SM.skills_for(it.get("vuln_class", "")) + SM.tech_skills(tech)
-        probe = SM.probe_for(it.get("vuln_class", ""), it["url"], it.get("param"))
-        task = (self._roe() + "\n"
-                f"TASK: Test {it['url']} (parameter `{it.get('param','')}`) for {it.get('vuln_class')}, strictly "
-                f"within the rules of engagement above. Apply the methodology of: {', '.join(skills)}. "
-                f"curl-FIRST: use curl for your requests; use the Burp MCP tools ONLY if you genuinely need "
-                f"OOB/blind/fuzzing (e.g. Collaborator for blind SSRF/XXE). Starter probe: {probe} . "
-                f"Only claim a vulnerability if you can DEMONSTRATE real, exploitable impact (not mere reflection, "
-                f"an error, or a permissive header) using ONLY in-scope, read-only actions. "
-                f"End with a fenced ```json``` object: "
-                f'{{"vulnerable":true|false,"severity":"low|medium|high|critical","evidence":"<what proves it>",'
-                f'"request":"<the winning request>","hosts_contacted":["every host you sent a request to"],'
-                f'"proof_note":"<empty, or why proof was limited by scope/read-only>"}}.')
-        r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
-        if r.get("error"):
-            self.eng.log(f"hunt agent error ({it['url']}): {r['error']}")
-            # Hard error (timeout / rate-limit / parse / missing CLI): the item was NOT
-            # actually tested. Flag it so the caller leaves it on the worklist for retry.
-            return {"vulnerable": False, "errored": True, "error": r["error"],
-                    "rate_limited": r["error"] == "rate-limited"}
-        verdict = A.extract_json(r["result"])
-        if not isinstance(verdict, dict) or not isinstance(verdict.get("vulnerable"), bool):
-            # Agent ran but produced no usable verdict — inconclusive, not a real negative.
-            self.eng.log(f"hunt: no usable verdict for {it['url']} — inconclusive, left for retry")
-            return {"vulnerable": False, "errored": True, "error": "no-verdict"}
-        return verdict
+        # Live agents run curl/Burp subprocesses whose egress is not contained by
+        # AuthorizationPolicy — fail closed (hunt() also returns before dispatch).
+        return {"vulnerable": False, "errored": True, "error": "live-agents-disabled"}
 
     # ---------------- validate ----------------
     def validate(self):
         self.eng.set_phase("validate")
+        if not self.mock:
+            # Validators are LLM agents with shell/Burp access; without contained
+            # egress they could touch out-of-scope hosts — fail closed.
+            self.eng.log("validate: disabled — live agents are not under egress enforcement")
+            return
         confirmed_keys = {self.eng._key(finding) for finding in self.eng.state["confirmed"]}
         finished_keys = confirmed_keys | set(self.eng.state["rejected"])
         pending = [candidate for candidate in self.eng.state["candidates"]
@@ -417,23 +397,9 @@ class Engine:
     def _validate_agent(self, c):
         if self.mock:
             return MOCK_VALIDATE.get((c["url"], c["vuln_class"]), {"real": False, "reason": "mock-default"})
-        task = (self._roe() + "\n"
-                f"Adversarially verify a claimed finding (be skeptical — default to false positive if unproven). "
-                f"Claim: {c['vuln_class']} at {c['url']} (param `{c.get('param','')}`). "
-                f"Reported evidence: {c.get('evidence','')[:400]}. "
-                f"Independently re-test it WITHIN the rules of engagement above (in-scope + read-only only). If the only "
-                f"proof would require an out-of-scope host or an intrusive action, treat the impact as UNPROVEN and lower "
-                f"the severity. Is it a REAL, exploitable vulnerability or a false positive? "
-                f"End with a fenced ```json``` object: "
-                f'{{"real":true|false,"severity":"low|medium|high|critical","reason":"<why, incl. any scope/intrusive caveat>"}}.')
-        r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
-        if r.get("error"):
-            self.eng.log(f"validate agent error: {r['error']}")
-            return {"real": False, "reason": f"verify error: {r['error']}", "errored": True}
-        verdict = A.extract_json(r["result"])
-        if not isinstance(verdict, dict) or not isinstance(verdict.get("real"), bool):
-            return {"real": False, "reason": "no usable verdict", "errored": True}
-        return verdict
+        # Live validators are LLM agents with shell/Burp access; without contained
+        # egress they could touch out-of-scope hosts — fail closed.
+        return {"real": False, "reason": "live-agents-disabled", "errored": True}
 
     # ---------------- report ----------------
     def report(self):

@@ -12,7 +12,9 @@ automation points. It does **not** try to test everything itself; active hunting
 2. **Map-first, hunting opt-in.** A default run stops at the **arsenal map** and hands off to
    you. Spend agents only when you choose (`--hunt`).
 3. **Show every stage.** Each phase logs what it found, live, so you always know where to focus.
-4. **Curl-first.** Active testing uses `curl`; Burp MCP is optional (OOB/blind/fuzzing only).
+4. **Egress-enforced.** All network I/O goes through `transport.py`, which connects only to
+   IPs authorized by `authorization.py` (fail-closed). Live agents, shell tools, MCP/Burp,
+   and subprocess crawlers (`gau`/`katana`) are disabled until their egress is contained.
 5. **Safe by construction.** Scope is a deterministic allowlist; agents run **read-only by
    default** with hard rules-of-engagement; a deterministic scope-audit flags any out-of-scope PoC.
 
@@ -22,7 +24,7 @@ automation points. It does **not** try to test everything itself; active hunting
    │          │         └ surface → skill arsenal +       │   │         └ adversarial verifier (read-only)
    │          │           curl-first probes (arsenal.md)  │   └ curl-first agent per ranked (url,param,class), skills-off
    │          └ class-weight priority (secrets boosted)   │
-   └ service/tech + JS endpoints + JS secrets + ALL params (gau + katana), categorized
+   └ service/tech + JS endpoints + JS secrets + params (gau/katana disabled), categorized
 ```
 > **OSINT (subdomain/asset enum) is a *separate* concern** — handled by Claude-OSINT, not the
 > engine. The engine takes the in-scope seed target(s) and goes straight to deterministic recon.
@@ -30,11 +32,13 @@ automation points. It does **not** try to test everything itself; active hunting
 | Piece | What it is |
 |---|---|
 | `scope.py` | deterministic allowlist (apex/wildcard/CIDR/regex; deny-wins; default-deny). Enforced at recon **and** hunt. |
-| `recon.py` | **deterministic recon** — per target: service/tech (JS markers), JS-bundle endpoint mining, **JS secret scanning** (AWS/GCP/Anthropic/OpenAI/Slack/GitHub/Stripe/EmailJS… keys, redacted), and **all input parameters** from two independent sources — `gau` (passive historical) + `katana` (active live crawl). Noise-filtered, scope-filtered, multi-class categorized. No LLM in the find-step. |
+| `authorization.py` | **fail-closed egress policy** — validates scheme/host/port, resolves DNS and requires every returned IP to be authorized, blocks intrusive methods by default, and denies on audit failure. Injected per `Engine` (no global mutable policy). |
+| `transport.py` | **pinned-IP HTTP transport** — the only network path. Connects to the authorized IP while preserving `Host`/TLS SNI, re-authorizes every redirect hop, strips sensitive headers on cross-origin redirects, and bounds decompressed bodies. |
+| `recon.py` | **deterministic recon** — per target: service/tech (JS markers), JS-bundle endpoint mining, **JS secret scanning** (AWS/GCP/Anthropic/OpenAI/Slack/GitHub/Stripe/EmailJS… keys, redacted), and input parameters discovered by in-scope probing — the `gau` (passive historical) and `katana` (active crawl) subprocess sources are **disabled** until their egress is contained. Noise-filtered, scope-filtered, multi-class categorized. No LLM in the find-step. |
 | `skill_map.py` | **arsenal categorization** — maps each `(endpoint\|param, class)` → the specific `hunt-*` skill(s) **actually installed** in `~/.claude/skills`, plus a curl-first starter probe. Tech-stack skills (`hunt-nextjs`, `hunt-nodejs`…) mapped from the fingerprint. |
-| `osint.py` | **separate/optional** — per-target service/tech probe (PD `httpx-toolkit`) reused by recon. Its subdomain-enum path is *not* in the engine flow (that's Claude-OSINT). |
+| `osint.py` | **separate/optional** — per-target service/tech probe over the authorized transport, reused by recon. Passive subdomain enumeration and standalone probing are disabled until egress is contained (run via `engine` with an authorized scope). |
 | `state.py` | persistent, resumable engagement store (`state.json` + `evidence/` + `engine.log` + `arsenal.md` + `report.md`). |
-| `agent.py` | headless `claude -p` dispatch + JSON extraction. **Skills OFF by default** (eval: ~0 capability gain, saves ~12–15k tokens/agent). Used only for the opt-in hunt/validate. |
+| `agent.py` | headless `claude -p` dispatch + JSON extraction. **Disabled by default** (`live-agents-disabled`) — shell/MCP egress is not contained. `allow_unsafe_egress`/`allow_mcp` remain explicit unsafe overrides for future contained integration. |
 | `engine.py` | the orchestrator: phases, scope enforcement, ranking, the map, parallel hunt/validate, candidate→confirm, report. |
 
 ## The map (the default deliverable)
@@ -50,7 +54,9 @@ map:   redirect_to   https://t/wp-login.php?redirect_to=FUZZ   ssrf→hunt-ssrf 
 python3 engine/engine.py --scope my-engagement.json
 #   scope file = {name, in_scope, out_of_scope, seeds}; output in ~/.bughunter-engagements/<name>/
 
-# OPT-IN — auto-test the mapped surface with agents (read-only, curl-first, parallel):
+# OPT-IN — auto-test the mapped surface with agents (read-only, curl-first, parallel).
+# NOTE: currently fails closed — live agents are disabled until egress containment
+# (`live-agents-disabled`). Burp MCP config alone does not enable anything.
 cp engine/burp-mcp.json.example engine/burp-mcp.json   # only if you want Burp for OOB/blind
 python3 engine/engine.py --scope my-engagement.json --hunt --parallel 3 --max-hunts 12
 python3 engine/engine.py --scope my-engagement.json --hunt --allow-intrusive   # permit state-changing PoCs (off by default)
@@ -67,6 +73,11 @@ Key flags: `--hunt` (opt into agents) · `--allow-intrusive` (default OFF = read
 `--use-metrics` (opt-in leak-proof generic hit-rate metrics).
 
 ## Safety
+- **Fail-closed egress** — every network request is authorized by `AuthorizationPolicy`
+  against the engagement `Scope` (scheme/host/port + all resolved IPs), audited to
+  `security-audit.jsonl` (target logged without query/fragment), and transported only to
+  the approved IP. Redirects re-authorize each hop; audit failure denies; intrusive methods
+  are blocked unless explicitly allowed.
 - **Read-only by default** — hunt/validate agents are told: in-scope hosts only (never
   third-party, even to prove a finding), and no state-changing actions (no emails/writes/
   deletes/cache-purge, don't exercise exposed creds). `--allow-intrusive` lifts this.

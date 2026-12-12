@@ -15,31 +15,17 @@ This is exactly the technique that surfaces a SPA's real API endpoints by hand (
 unauthenticated chat/LLM route buried in a bundle). Classification is a cheap keyword
 heuristic (the agent is reserved for the HUNT phase, where judgment is needed).
 
-stdlib-only fallback; uses `requests` if available (gzip/redirects handled cleanly).
+All network I/O goes through transport.py (AuthorizationPolicy + pinned IP).
+Subprocess network tools (gau/katana/curl) are disabled until egress is contained.
 """
 import re
 from collections import Counter
-from shutil import which
 from urllib.parse import urljoin, urlparse
 
-_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-
-import gzip
-import urllib.error
-import urllib.request
+import transport as T
 
 MAX_REDIRECTS = 5
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A 3xx is surfaced as an HTTPError instead of being auto-followed, so recon
-    decides each hop against scope rather than chasing Location anywhere (#181)."""
-    def redirect_request(self, *a, **k):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
+MAX_BODY = 2_000_000
 
 
 def _walk(fetch_one, url, allow):
@@ -60,38 +46,22 @@ def _walk(fetch_one, url, allow):
     return result
 
 
-try:
-    import requests
-    _SESS = requests.Session()
-    _SESS.headers["User-Agent"] = _UA
+def _lower_headers(headers):
+    return {str(k).lower(): str(v) for k, v in (headers or {}).items()}
 
-    def _get(url, timeout=20, allow=None):
-        def one(u):
-            try:
-                r = _SESS.get(u, timeout=timeout, allow_redirects=False)
-                return (r.status_code, r.headers.get("location"),
-                        (r.text, r.url, {k.lower(): v for k, v in r.headers.items()}))
-            except Exception:
-                return 0, None, ("", u, {})
-        return _walk(one, url, allow)
-except ImportError:                          # stdlib fallback
-    def _get(url, timeout=20, allow=None):
-        def one(u):
-            try:
-                req = urllib.request.Request(u, headers={"User-Agent": _UA, "Accept-Encoding": "gzip"})
-                r = _OPENER.open(req, timeout=timeout)
-                data = r.read()
-                if r.headers.get("Content-Encoding") == "gzip":
-                    data = gzip.decompress(data)
-                return (r.status, None,
-                        (data.decode("utf-8", "replace"), r.geturl(),
-                         {k.lower(): v for k, v in r.headers.items()}))
-            except urllib.error.HTTPError as e:
-                hdrs = {k.lower(): v for k, v in (e.headers or {}).items()}
-                return e.code, hdrs.get("location"), ("", u, hdrs)
-            except Exception:
-                return 0, None, ("", u, {})
-        return _walk(one, url, allow)
+
+def _get(url, timeout=20, allow=None, policy=None):
+    """GET via transporte autorizado. Cada hop é re-autorizado (DNS/IP/auditoria)."""
+    def one(u):
+        resp = T.request(u, method="GET", timeout=timeout, max_bytes=MAX_BODY,
+                         max_redirects=0, headers={"Accept-Encoding": "identity"},
+                         policy=policy)
+        if resp.status == 0:
+            return 0, None, ("", u, {})
+        hdrs = _lower_headers(resp.headers)
+        loc = resp.location if 300 <= resp.status < 400 else None
+        return resp.status, loc, (resp.text, resp.final_url or u, hdrs)
+    return _walk(one, url, allow)
 
 JS_SRC = re.compile(r'<script[^>]+src=["\']([^"\']+\.js[^"\']*)["\']', re.I)
 REL_API = re.compile(
@@ -174,7 +144,7 @@ def scan_secrets(text, url):
     return out
 
 
-def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
+def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print, policy=None):
     """Deterministically map the in-scope surface. Returns (surface_items, oos_hosts).
     seeds: explicit seed URLs (e.g. OSINT-discovered live hosts); defaults to scope.seeds.
     interesting_only filters out marketing/content pages, keeping real attack surface."""
@@ -183,7 +153,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
     for seed in (seeds or scope.seeds):
         if not scope.in_scope_host(seed):
             log(f"recon: seed {seed} not in scope — skip"); continue
-        html, final, hdrs = _get(seed, allow=scope.in_scope_host)
+        html, final, hdrs = _get(seed, allow=scope.in_scope_host, policy=policy)
         if not scope.in_scope_host(final):
             log(f"recon: seed {seed} redirected off-scope to {final} — skip"); continue
         base = f"{urlparse(final).scheme}://{urlparse(final).netloc}"
@@ -191,7 +161,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
             seed_base = base
         log(f"recon: fetched {seed} ({len(html)} bytes, server={hdrs.get('server','?')})")
         for p in ("/robots.txt", "/sitemap.xml"):
-            t, _, _ = _get(base + p, allow=scope.in_scope_host)
+            t, _, _ = _get(base + p, allow=scope.in_scope_host, policy=policy)
             for a, b in re.findall(r'(?:Allow|Disallow):\s*(\S+)|<loc>([^<]+)</loc>', t):
                 pp = a or b
                 if pp:
@@ -208,7 +178,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
                           "params": INPUT_NAME.findall(fm)})
 
     for ju in sorted(js_urls)[:max_js]:
-        js, _, _ = _get(ju, allow=scope.in_scope_host)
+        js, _, _ = _get(ju, allow=scope.in_scope_host, policy=policy)
         if js:
             js_base = f"{urlparse(ju).scheme}://{urlparse(ju).netloc}"
             _mine(js, found_rel, found_abs, js_base)
@@ -388,33 +358,9 @@ def classes_for_param(name, url=""):
 
 
 def _gau_urls(scope, log):
-    """Passive: gau historical parameterized URLs (in-scope). url -> source."""
-    import subprocess
-    from urllib.parse import urlparse
-    if not which("gau"):
-        log("params: gau not installed — skipping historical param discovery")
-        return {}
-    try:
-        from osint import enumeration_roots
-    except ImportError:
-        from .osint import enumeration_roots       # engine imported as a package
-    # enumeration_roots keeps multi-label TLDs intact (app.example.co.uk stays,
-    # not co.uk) and doesn't truncate IP seeds (#276); it replaces the old
-    # last-two-labels guess that queried whole public suffixes.
-    apexes = set(enumeration_roots(scope))
-    urls = {}
-    for apex in sorted(apexes):
-        try:
-            out = subprocess.run(["gau", apex], capture_output=True, text=True, timeout=120).stdout
-        except Exception:
-            out = ""
-        for u in out.splitlines():
-            u = u.strip()
-            if u and "?" in u and scope.in_scope_host(u):
-                urls.setdefault(u, "gau-historical")
-    log(f"params: gau -> {len(urls)} in-scope parameterized historical URL(s)"
-        + ("" if urls else " (0 — gau likely rate-limited/transient this run; katana below is independent)"))
-    return urls
+    """Passive historical params are disabled until gau egress is contained."""
+    log("params: gau disabled — subprocess network egress is not contained")
+    return {}
 
 
 def _katana_host_rule(rule):
@@ -476,56 +422,22 @@ def _katana_scope(scope):
 
 
 def _katana_urls(scope, log, depth=2, timeout=150):
-    """Active live crawl (katana, GET-only) -> in-scope URLs. Independent of gau's flakiness."""
-    import subprocess
-    if not which("katana"):
-        log("params: katana not installed — skipping live crawl")
-        return {}
-    field_scope, out_scope = _katana_scope(scope)
-    if field_scope == "fqdn":
-        log("params: katana crawl limited to each exact seed host "
-            "(scope rules can't be expressed as one crawl regex)")
-    urls, crawled = {}, 0
-    for seed in scope.seeds:
-        if not scope.in_scope_host(seed):           # never crawl an out-of-scope seed (#274)
-            continue
-        cmd = ["katana", "-u", seed, "-silent", "-jc", "-d", str(depth),
-               "-kf", "all", "-c", "10", "-timeout", "10", "-rl", "100",
-               "-fs", field_scope]
-        if out_scope:
-            cmd += ["-cos", out_scope]
-        try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
-        except Exception:
-            out = ""
-        for u in out.splitlines():
-            u = u.strip()
-            if u and scope.in_scope_host(u):
-                crawled += 1
-                if "?" in u:
-                    urls.setdefault(u, "katana-crawl")
-    log(f"params: katana live-crawl -> {crawled} in-scope URL(s), {len(urls)} parameterized")
-    return urls
+    """Active katana crawl is disabled until crawler egress is contained."""
+    log("params: katana disabled — subprocess network egress is not contained")
+    return {}
 
 
-def _probe(url, timeout=12, allow=None):
-    """GET url, return (status_code, body). Status-aware (unlike _get). Redirects are
-    followed one hop at a time only while allow(next) holds; allow=None follows none."""
-    import subprocess
-
+def _probe(url, timeout=12, allow=None, policy=None):
+    """GET url via transporte autorizado, return (status_code, body). Redirects são
+    seguidos um hop por vez apenas enquanto allow(next) valer; allow=None não segue."""
     def one(u):
-        try:
-            out = subprocess.run(
-                ["curl", "-s", "-g", "-m", str(timeout), "-w", "\\n__ST__%{http_code}__LOC__%{redirect_url}", "--", u],
-                capture_output=True, text=True, timeout=timeout + 5).stdout
-            if "__ST__" in out:
-                body, meta = out.rsplit("__ST__", 1)
-                st, _, loc = meta.partition("__LOC__")
-                code = int(st.strip()) if st.strip().isdigit() else 0
-                return code, (loc.strip() or None), (code, body)
-            return 0, None, (0, out)
-        except Exception:
+        resp = T.request(u, method="GET", timeout=timeout, max_bytes=MAX_BODY,
+                         max_redirects=0, headers={"Accept-Encoding": "identity"},
+                         policy=policy)
+        if resp.status == 0:
             return 0, None, (0, "")
+        loc = resp.location if 300 <= resp.status < 400 else None
+        return resp.status, loc, (resp.status, resp.text)
     return _walk(one, url, allow)
 
 
@@ -546,7 +458,7 @@ def _probe_verdict(code):
     return "compare"
 
 
-def prune_inert_params(items, log=print, scope=None):
+def prune_inert_params(items, log=print, scope=None, policy=None):
     """Drop param items whose ENDPOINT is dead (404/410) or whose PARAM is inert (no effect on the
     response beyond echoing itself). Deterministic: marker-normalized body-diff vs the no-param
     baseline — removing the marker first neutralizes the canonical/og:url reflection trap. Keeps
@@ -565,11 +477,11 @@ def prune_inert_params(items, log=print, scope=None):
         base_path = it.get("url", "").split("?", 1)[0]
         param = it.get("param", "")
         if base_path not in base_cache:
-            base_cache[base_path] = _probe(base_path, allow=allow)
+            base_cache[base_path] = _probe(base_path, allow=allow, policy=policy)
         bcode, bbody = base_cache[base_path]
         verdict = _probe_verdict(bcode)
         if verdict == "compare":
-            tcode, tbody = _probe(f"{base_path}?{param}={marker}", allow=allow)
+            tcode, tbody = _probe(f"{base_path}?{param}={marker}", allow=allow, policy=policy)
             verdict = _probe_verdict(tcode)
         if verdict == "unjudged":
             kept.append(it)                            # probe failed or gated — can't judge; keep, don't prune
@@ -677,12 +589,10 @@ def _seed_origin(seed):
 
 
 def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-00000",
-                           *, allow_intrusive=False):
+                           *, allow_intrusive=False, policy=None):
     """Probe declared-secured operations unauthenticated. By default, probe only GET.
     Report responses that reach the handler or request validation without authentication.
     """
-    import urllib.request
-    import urllib.error
     import time
     # A global `security: []` means "no auth for the whole API" — treat as NOT secured
     # (mirror the op-level `!= []` check below), else public ops are wrongly swept as broken-auth.
@@ -715,14 +625,12 @@ def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-
             if q:
                 url += ("&" if "?" in url else "?") + "&".join(q)
             data = b"{}" if m in ("post", "put", "patch") else None
-            req = urllib.request.Request(url, data=data, method=m.upper(),
-                                         headers={"Accept": "application/json", "Content-Type": "application/json"})
-            try:
-                code = _OPENER.open(req, timeout=10).status   # no-redirect: a 302 to /login grades as itself
-            except urllib.error.HTTPError as e:
-                code = e.code
-            except Exception:
-                code = 0
+            resp = T.request(url, method=m.upper(), data=data, timeout=10,
+                             max_bytes=MAX_BODY, max_redirects=0,
+                             headers={"Accept": "application/json",
+                                      "Content-Type": "application/json"},
+                             context="auth-sweep", policy=policy)
+            code = resp.status   # no-redirect: a 302 to /login grades as itself
             n += 1
             if code in (200, 201, 202, 204, 422):     # reached the handler/validation unauth = NOT enforced
                 broken.append({"url": url, "param": "", "vuln_class": "auth-bypass", "source": "auth-sweep",
@@ -754,7 +662,7 @@ WELLKNOWN = ["/__/firebase/init.json", "/.well-known/oauth-authorization-server"
              "/.well-known/security.txt", "/security.txt", "/robots.txt"]
 
 
-def platform_recon(scope, log=print):
+def platform_recon(scope, log=print, policy=None):
     """Probe platform/.well-known config endpoints — cheap, high-signal: Firebase config disclosure,
     OAuth/OIDC discovery (reveals authorize/token/register), robots disallows. Returns surface items."""
     import json as _json
@@ -768,7 +676,7 @@ def platform_recon(scope, log=print):
         if not scope.in_scope_host(base):
             continue
         for wk in WELLKNOWN:
-            code, body = _probe(base + wk, allow=scope.in_scope_host)
+            code, body = _probe(base + wk, allow=scope.in_scope_host, policy=policy)
             if code != 200:
                 continue
             b = body.lstrip()
@@ -814,7 +722,7 @@ def platform_recon(scope, log=print):
     return items
 
 
-def openapi_recon(scope, log=print, *, allow_intrusive=False):
+def openapi_recon(scope, log=print, *, allow_intrusive=False, policy=None):
     """If the target exposes an OpenAPI schema, parse it into categorized (path,method,class) work
     units — the ideal deterministic recon for an API host. Returns already-expanded surface items."""
     import json as _json
@@ -825,7 +733,7 @@ def openapi_recon(scope, log=print, *, allow_intrusive=False):
             continue
         seen.add(host)
         for op_path in OPENAPI_PATHS:
-            code, body = _probe(host + op_path, allow=scope.in_scope_host)
+            code, body = _probe(host + op_path, allow=scope.in_scope_host, policy=policy)
             if code != 200 or not body.lstrip().startswith("{"):
                 continue
             try:
@@ -859,15 +767,16 @@ def openapi_recon(scope, log=print, *, allow_intrusive=False):
                                       "note": f"{m.upper()} {p} [{'AUTH' if secured else 'NO-AUTH'}]"})
             log(f"openapi: {host}{op_path} -> '{title}', {len(paths)} path(s) "
                 f"({noauth} no-auth op(s)) -> {len(items)} categorized unit(s)")
-            items += auth_enforcement_sweep(spec, base, log, allow_intrusive=allow_intrusive)
+            items += auth_enforcement_sweep(spec, base, log, allow_intrusive=allow_intrusive,
+                                            policy=policy)
             break
     return items
 
 
-def gather_params(scope, log=print, max_items=80):
-    """Deterministic parameter discovery from TWO independent sources — gau (passive historical)
-    and katana (active live crawl) — merged, scope/noise-filtered into (endpoint,param) pairs,
-    then inertness-pruned so only live/processable params reach the map."""
+def gather_params(scope, log=print, max_items=80, policy=None):
+    """Deterministic parameter discovery. gau/katana subprocess sources are disabled
+    until egress is contained; remaining params are scope/noise-filtered into
+    (endpoint,param) pairs, then inertness-pruned via the authorized transport."""
     from urllib.parse import urlparse, parse_qs
     src = {}
     for u, s in _gau_urls(scope, log).items():
@@ -888,8 +797,8 @@ def gather_params(scope, log=print, max_items=80):
                 continue
             seen.add(key)
             items.append({"url": f"{base}?{p}=FUZZ", "param": p, "method": "GET", "source": src[u]})
-    log(f"params: {len(items)} unique (endpoint,param) pair(s) from gau+katana after noise filter")
-    return prune_inert_params(items[:max_items], log, scope=scope)
+    log(f"params: {len(items)} unique (endpoint,param) pair(s) after noise filter")
+    return prune_inert_params(items[:max_items], log, scope=scope, policy=policy)
 
 
 if __name__ == "__main__":
@@ -900,7 +809,13 @@ if __name__ == "__main__":
         seeds = [sys.argv[1]]
         host = sys.argv[2] if len(sys.argv) > 2 else urlparse(sys.argv[1]).hostname
         sc = Scope(in_scope=[host, "*." + host], seeds=seeds, name="adhoc")
-        items, oos = spa_recon(sc)
+        import os
+        import tempfile
+        from authorization import AuthorizationPolicy
+        audit_dir = tempfile.mkdtemp(prefix="cbh-recon-")
+        policy = AuthorizationPolicy(
+            scope=sc, audit_path=os.path.join(audit_dir, "security-audit.jsonl"))
+        items, oos = spa_recon(sc, policy=policy)
         print(f"\n{len(items)} in-scope surface item(s):")
         for it in items:
             print(f"  [{classify(it):13s}] {it['url']}  {('· ' + it['param']) if it.get('param') else ''}")
