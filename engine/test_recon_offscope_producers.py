@@ -10,6 +10,7 @@ whose joined netloc differs from the base's must be skipped.
 from a discovery document with no scope check, so a third-party IdP lands in the
 surface/arsenal as an oauth target. Only in-scope endpoints may be added.
 """
+import types
 import unittest
 from unittest import mock
 
@@ -21,14 +22,12 @@ class AuthSweepAuthorityTests(unittest.TestCase):
     def setUp(self):
         self.sent = []
 
-        class FakeResp:
-            status = 200
+        def fake_request(url, method="GET", **kw):
+            self.sent.append(url)
+            return types.SimpleNamespace(status=200, headers={}, text="",
+                                         location=None, final_url=url, error=None)
 
-        def fake_open(req, timeout=10):
-            self.sent.append(req.full_url)
-            return FakeResp()
-
-        self.patch = mock.patch.object(recon._OPENER, "open", side_effect=fake_open)
+        self.patch = mock.patch.object(recon.T, "request", side_effect=fake_request)
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
@@ -53,7 +52,7 @@ class OpenapiAuthorityTests(unittest.TestCase):
         spec = {"paths": {"/good": {"get": {}}, "users/{id}": {"get": {}},
                           "@evil.example/x": {"get": {}}}}
 
-        def fake_probe(url, allow=None):
+        def fake_probe(url, allow=None, policy=None):
             if url.endswith("/openapi.json"):
                 import json
                 return 200, json.dumps(spec)
@@ -78,7 +77,7 @@ class PlatformReconRobotsAuthorityTests(unittest.TestCase):
                   "Disallow: @evil.example/secret\n"
                   "Disallow: .evil.example/x\n")
 
-        def fake_probe(url, allow=None):
+        def fake_probe(url, allow=None, policy=None):
             if url.endswith("/robots.txt"):
                 return 200, robots
             return 0, ""
@@ -102,7 +101,7 @@ class PlatformReconOidcScopeTests(unittest.TestCase):
             "registration_endpoint": "https://app.example.com/oauth/register",
         }
 
-        def fake_probe(url, allow=None):
+        def fake_probe(url, allow=None, policy=None):
             if url.endswith("/.well-known/openid-configuration"):
                 import json
                 return 200, json.dumps(disco)

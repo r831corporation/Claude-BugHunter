@@ -14,7 +14,7 @@ class SpaDeterminism(unittest.TestCase):
         html = "".join(f'<script src="{b}"></script>' for b in bundles)
         mined = []
 
-        def fake_get(url, timeout=20, allow=None):
+        def fake_get(url, timeout=20, allow=None, policy=None):
             if url.endswith(".js"):
                 mined.append(url)
                 return "", url, {}

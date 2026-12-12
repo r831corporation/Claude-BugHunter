@@ -12,7 +12,7 @@ body/upload/HEAD flag, and no -X other than GET. Everything else still skips.
 import unittest
 
 import verifier
-from test_verifier import _Fetch, _Scope
+from test_verifier import _Fetch, _Scope, _capture
 
 BASE = "https://target.test/f"
 
@@ -85,17 +85,17 @@ class CaptureCurlFinding(unittest.TestCase):
         fetch = _Fetch({url: (200, {}, None, "root:x:0:0:root:/root:/bin/bash")})
         f = {"vuln_class": "lfi", "url": "https://target.test/f",
              "request": f"curl -s '{url}'"}
-        verifier.capture_exchange(f, fetch, _Scope())
+        _capture(f, fetch, _Scope())
         verifier.corroborate(f)
         self.assertTrue(f["exchange"].get("replayed"), f["exchange"])
-        self.assertEqual(fetch.calls, [("GET", url)])
+        self.assertEqual(fetch.calls, [url])
         self.assertEqual(f["corroboration"], "confirmed")
 
     def test_curl_to_out_of_scope_host_is_not_fetched(self):
         fetch = _Fetch({})
         f = {"vuln_class": "lfi", "url": "https://target.test/f",
              "request": "curl -s https://evil.test/f"}
-        verifier.capture_exchange(f, fetch, _Scope())
+        _capture(f, fetch, _Scope())
         self.assertEqual(f["exchange"]["skipped"], "out-of-scope")
         self.assertEqual(fetch.calls, [])
 
@@ -103,7 +103,7 @@ class CaptureCurlFinding(unittest.TestCase):
         fetch = _Fetch({})
         f = {"vuln_class": "sqli", "url": "https://target.test/f",
              "request": "curl -s -X POST -d \"id=1'\" https://target.test/f"}
-        verifier.capture_exchange(f, fetch, _Scope())
+        _capture(f, fetch, _Scope())
         self.assertEqual(f["exchange"]["skipped"], "non-idempotent-request")
         self.assertEqual(fetch.calls, [])
 

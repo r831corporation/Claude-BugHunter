@@ -1,11 +1,13 @@
 """osint.probe must report a host that answered as live, however its redirects end.
 
-A redirect loop (a host that sets a cookie and redirects to itself, which a
-cookie-less curl never satisfies) or a chain longer than MAX_REDIRECTS used to
-exhaust the hop loop on https and then on http, so probe() returned None and the
-host was dropped from the run as "dead/no-DNS".
+A redirect loop (a host that sets a cookie and redirects to itself) or a chain
+longer than MAX_REDIRECTS used to exhaust the hop loop on https and then on
+http, so probe() returned None and the host was dropped from the run as
+"dead/no-DNS". Redirects are now walked one hop at a time through
+transport.request (max_redirects=0), re-authorized per hop.
 """
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import osint
@@ -13,10 +15,8 @@ from scope import Scope
 
 
 def _reply(status, location=None):
-    head = f"HTTP/1.1 {status} x\r\n"
-    if location:
-        head += f"Location: {location}\r\n"
-    return head + "Server: nginx\r\n\r\n"
+    return SimpleNamespace(status=status, headers={"Server": "nginx"},
+                           location=location, text="", final_url="", error=None)
 
 
 class ProbeRedirectBudget(unittest.TestCase):
@@ -25,10 +25,14 @@ class ProbeRedirectBudget(unittest.TestCase):
         self.calls = []
 
     def _probe(self, responder):
-        def fake_run(cmd, timeout=0):
-            self.calls.append(cmd[-1])
-            return responder(cmd[-1])
-        with mock.patch.object(osint, "_run", side_effect=fake_run):
+        """responder(url) -> SimpleNamespace, or None/"" for a dead host."""
+        def fake_request(url, **kw):
+            self.calls.append(url)
+            r = responder(url)
+            return r if r is not None else SimpleNamespace(
+                status=0, headers={}, location=None, text="", final_url=url,
+                error="dead")
+        with mock.patch.object(osint.T, "request", side_effect=fake_request):
             return osint.probe("app.example.com", allow=self.allow)
 
     def test_self_redirect_loop_is_live(self):
@@ -70,13 +74,16 @@ class ProbeRedirectBudget(unittest.TestCase):
         self.assertFalse(any("evil.test" in c for c in self.calls))
 
     def test_dead_host_is_still_none(self):
-        self.assertIsNone(self._probe(lambda url: ""))
+        self.assertIsNone(self._probe(lambda url: None))
         self.assertEqual(self.calls, ["https://app.example.com/", "http://app.example.com/"])
 
     def test_probe_hosts_keeps_looping_host(self):
         scope = Scope(["app.example.com"])
-        with mock.patch.object(osint, "_pd_httpx", return_value=None), \
-             mock.patch.object(osint, "_run", side_effect=lambda cmd, timeout=0: _reply(302, "/")):
+
+        def fake_request(url, **kw):
+            return _reply(302, "/")
+
+        with mock.patch.object(osint.T, "request", side_effect=fake_request):
             targets, _tool = osint.probe_hosts(["app.example.com"], log=lambda *a: None, scope=scope)
         self.assertEqual([t["host"] for t in targets], ["app.example.com"])
 

@@ -16,6 +16,7 @@ class ValidationCurrentScopeTests(unittest.TestCase):
             engagement.add_candidate(removed)
             engagement.add_candidate(active)
             runner = Engine.__new__(Engine)
+            runner.mock = True          # live validate is disabled; mock reaches the loop
             runner.eng = Engagement(folder, "synthetic")
             runner.scope = Scope(["example.test"], ["removed.example.test"])
             runner.parallel = 1

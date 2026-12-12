@@ -18,6 +18,7 @@ class ValidationResumeTests(unittest.TestCase):
             engagement.confirm(first, {"real": True})
 
             runner = engine.Engine.__new__(engine.Engine)
+            runner.mock = True          # live validate is disabled; mock reaches the loop
             runner.eng = Engagement(base, "synthetic")
             runner.scope = Scope(["example.test"])
             runner.parallel = 1
@@ -29,6 +30,7 @@ class ValidationResumeTests(unittest.TestCase):
     def test_resume_retries_inconclusive_but_not_rejected_candidates(self):
         with tempfile.TemporaryDirectory() as base:
             runner = engine.Engine.__new__(engine.Engine)
+            runner.mock = True
             runner.eng = Engagement(base, "synthetic")
             rejected = {"url": "https://example.test/a", "vuln_class": "xss"}
             inconclusive = {**rejected, "url": "https://example.test/b"}

@@ -14,6 +14,7 @@ class HuntPersistenceTests(unittest.TestCase):
             item = {"url": "https://example.test/", "vuln_class": "cors"}
             engagement.add_surface([item])
             runner = engine.Engine.__new__(engine.Engine)
+            runner.mock = True          # live hunt is disabled; mock reaches the loop
             runner.eng = engagement
             runner.scope = SimpleNamespace(in_scope_host=lambda _: True)
             runner.max_hunts = runner.parallel = 1

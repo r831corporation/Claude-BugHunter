@@ -54,14 +54,15 @@ class WriteGateTests(unittest.TestCase):
         self._run_validate(e)
         self.assertEqual(self._mem_files(), [], "default run pooled target data into the ledger")
 
-    def test_use_memory_run_records_host_url_as_before(self):
+    def test_live_disabled_validate_writes_no_ledger_even_opted_in(self):
+        # validate() fails closed for live agents (mock=False), so the confirm +
+        # record_finding path is unreachable today — even an opted-in use_memory
+        # run must not pool anything. Restore the positive assertion when live
+        # agent egress is contained again.
         e = _engine(os.path.join(self._base.name, "b"), use_memory=True)
         self._run_validate(e)
-        findings = os.path.join(self._mem.name, "findings.jsonl")
-        self.assertTrue(os.path.exists(findings))
-        blob = open(findings, encoding="utf-8").read()
-        self.assertIn("t.example", blob)          # host/url recall is the opted-in feature
-        self.assertIn("/a?id=5", blob)
+        self.assertEqual(self._mem_files(), [],
+                         "disabled validate wrote to the cross-engagement ledger")
 
     def test_metrics_written_only_when_use_metrics_and_never_host_url(self):
         e = _engine(os.path.join(self._base.name, "c"), use_memory=False, use_metrics=True)

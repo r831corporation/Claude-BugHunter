@@ -6,14 +6,24 @@ re-check, and (Task 7) the auth sweep grading a 3xx as enforcement.
 """
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
+import authorization  # noqa: E402
 import recon  # noqa: E402
 from scope import Scope  # noqa: E402
+
+
+def _loopback_policy():
+    """(AuthorizationPolicy, audit_path) covering only the local test server."""
+    fd, audit = tempfile.mkstemp(prefix="recon-audit-", suffix=".jsonl")
+    os.close(fd)
+    return (authorization.AuthorizationPolicy(
+        scope=Scope(in_scope=["127.0.0.1"]), audit_path=audit), audit)
 
 
 class WalkTests(unittest.TestCase):
@@ -49,7 +59,7 @@ class SpaReconScopeTests(unittest.TestCase):
         scope = Scope(in_scope=["in.test"], seeds=["http://in.test/"])
         calls = []
 
-        def fake_get(url, timeout=20, allow=None):
+        def fake_get(url, timeout=20, allow=None, policy=None):
             calls.append(url)
             if url == "http://in.test/":
                 return ("<html></html>", "http://evil.test/", {})  # pretend it landed off-host
@@ -96,6 +106,8 @@ class AuthSweepRedirectTests(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _AuthRedirectHandler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.policy, audit = _loopback_policy()
+        self.addCleanup(lambda: os.unlink(audit))
 
     def tearDown(self):
         self.srv.shutdown()
@@ -103,7 +115,8 @@ class AuthSweepRedirectTests(unittest.TestCase):
 
     def test_302_to_login_is_enforcement_not_bypass(self):
         spec = {"security": [{"s": []}], "paths": {"/secure": {"get": {}}}}
-        broken = recon.auth_enforcement_sweep(spec, self.base, log=lambda *a, **k: None)
+        broken = recon.auth_enforcement_sweep(spec, self.base, log=lambda *a, **k: None,
+                                              policy=self.policy)
         self.assertEqual(broken, [], "a 302 to /login was graded as broken auth")
 
 
@@ -130,34 +143,44 @@ class PruneRedirectTests(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _RedirectingParamHandler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.policy, audit = _loopback_policy()
+        self.addCleanup(lambda: os.unlink(audit))
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
 
-    @unittest.skipUnless(__import__("shutil").which("curl"), "curl required")
     def test_prune_keeps_live_param_behind_in_scope_redirect(self):
         scope = Scope(in_scope=["127.0.0.1"])
         items = [{"url": self.base + "/r?p=FUZZ", "param": "p", "method": "GET", "source": "x"}]
-        kept = recon.prune_inert_params(items, log=lambda *a, **k: None, scope=scope)
+        kept = recon.prune_inert_params(items, log=lambda *a, **k: None,
+                                        scope=scope, policy=self.policy)
         self.assertEqual(len(kept), 1, "a live param behind an in-scope redirect was pruned")
 
 
-class OpenerNoRedirectTests(unittest.TestCase):
+class TransportNoRedirectTests(unittest.TestCase):
+    """The pinned-IP transport never auto-follows redirects (max_redirects=0
+    default); recon/osint walk hops explicitly through the scope predicate."""
+
     def setUp(self):
         self.srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.port = self.srv.server_address[1]
+        self.policy, audit = _loopback_policy()
+        self.addCleanup(lambda: os.unlink(audit))
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
 
-    def test_module_opener_does_not_follow_redirects(self):
-        import urllib.error
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            recon._OPENER.open("http://127.0.0.1:%d/a" % self.port, timeout=5)
-        self.assertEqual(cm.exception.code, 302)  # 3xx surfaced, not followed
+    def test_transport_returns_the_302_itself(self):
+        resp = recon.T.request("http://127.0.0.1:%d/a" % self.port, policy=self.policy)
+        self.assertEqual(resp.status, 302)          # surfaced, not followed to /b
+        self.assertEqual(resp.location, "http://evil.test/b")
+
+    def test_probe_without_allow_does_not_follow(self):
+        code, body = recon._probe("http://127.0.0.1:%d/a" % self.port, policy=self.policy)
+        self.assertEqual(code, 302)
 
 
 if __name__ == "__main__":

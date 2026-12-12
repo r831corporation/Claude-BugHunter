@@ -8,8 +8,8 @@ serve. Only a prefix on the spec's own origin may be used; another host or a
 templated server URL keeps the old origin-root behaviour.
 """
 import json
+import types
 import unittest
-import urllib.error
 from unittest import mock
 
 import recon
@@ -22,18 +22,18 @@ def _run(spec, seed=ORIGIN):
     scope = Scope(["api.shop.test"], seeds=[seed])
     sent = []
 
-    def fake_probe(url, allow=None):
+    def fake_probe(url, allow=None, policy=None):
         if url.endswith("/openapi.json"):
             return 200, json.dumps(spec)
         return 0, ""
 
-    class Opener:
-        def open(self, req, timeout=10):
-            sent.append(req.full_url)
-            raise urllib.error.HTTPError(req.full_url, 401, "unauthorized", {}, None)
+    def fake_request(url, method="GET", **kw):
+        sent.append(url)
+        return types.SimpleNamespace(status=401, headers={}, text="",
+                                     location=None, final_url=url, error=None)
 
     with mock.patch.object(recon, "_probe", side_effect=fake_probe), \
-            mock.patch.object(recon, "_OPENER", Opener()):
+            mock.patch.object(recon.T, "request", side_effect=fake_request):
         items = recon.openapi_recon(scope, log=lambda *a: None)
     return sorted({it["url"] for it in items}), sent
 

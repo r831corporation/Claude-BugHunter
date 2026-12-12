@@ -13,7 +13,15 @@ class AgentResultTests(unittest.TestCase):
             stdout=json.dumps(payload), stderr="",
         )
         with patch.object(agent.subprocess, "run", return_value=completed):
-            return agent.run_agent("Synthetic task")
+            # allow_unsafe_egress exercises the explicit unsafe path; the
+            # default remains disabled (asserted separately below).
+            return agent.run_agent("Synthetic task", allow_unsafe_egress=True)
+
+    def test_live_agents_disabled_by_default(self):
+        with patch.object(agent.subprocess, "run") as run:
+            result = agent.run_agent("Synthetic task")
+        self.assertEqual(result["error"], "live-agents-disabled")
+        run.assert_not_called()
 
     def test_cli_error_result_remains_retryable(self):
         result = self.run_result(

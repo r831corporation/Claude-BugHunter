@@ -56,19 +56,21 @@ if __name__ == "__main__":
 class LocationFieldRedaction(unittest.TestCase):
     def test_capture_exchange_redacts_location_field_without_breaking_open_redirect(self):
         import verifier
+        from test_verifier import _Fetch, _Scope, _capture
         loc = "https://app.example.com/cb?access_token=AKIAIOSFODNN7EXAMPLE&email=a@b.com"
-        fetch = lambda url: (302, {"Location": loc}, loc, "")
-        scope = type("S", (), {"reject_reason": lambda self, u: None})()
-        ex = verifier.capture_exchange({"url": "https://app.example.com/go", "request": "GET /go"},
-                                       fetch, scope)["exchange"]
+        url = "https://app.example.com/go"
+        fetch = _Fetch({url: (302, {"Location": loc}, loc, "")})
+        ex = _capture({"url": url, "request": "GET /go"}, fetch,
+                      _Scope(allow=("example.com",)))["exchange"]
         self.assertNotIn("AKIAIOSFODNN7EXAMPLE", ex["location"])
         self.assertNotIn("a@b.com", ex["location"])
         self.assertIn("app.example.com", ex["location"])   # host kept for open-redirect check
 
     def test_none_location_preserved(self):
         import verifier
-        fetch = lambda url: (200, {}, None, "ok")
-        scope = type("S", (), {"reject_reason": lambda self, u: None})()
-        ex = verifier.capture_exchange({"url": "https://x.example.com/", "request": "GET /"},
-                                       fetch, scope)["exchange"]
+        from test_verifier import _Fetch, _Scope, _capture
+        url = "https://x.example.com/"
+        fetch = _Fetch({url: (200, {}, None, "ok")})
+        ex = _capture({"url": url, "request": "GET /"}, fetch,
+                      _Scope(allow=("example.com",)))["exchange"]
         self.assertIsNone(ex["location"])

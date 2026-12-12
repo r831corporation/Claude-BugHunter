@@ -1,36 +1,20 @@
-"""#276: _gau_urls must derive query roots from osint.enumeration_roots(scope),
-not `".".join(host.split(".")[-2:])`, which truncates multi-label TLDs
-(app.example.co.uk -> co.uk) and IP seeds (10.0.0.1 -> 0.1)."""
-import types
+"""gau is disabled until its egress is contained, so it derives no roots and
+never shells out. The historical-URL root logic it used to apply is covered by
+osint.enumeration_roots (see test_osint_enumeration_roots.py); this file pins
+the disabled contract."""
 import unittest
-from unittest import mock
 
 import recon
+from scope import Scope
 
 
-class GauRoots(unittest.TestCase):
-    def _roots_for(self, in_scope, seeds):
-        from scope import Scope
-        scope = Scope(in_scope, seeds=seeds)
-        calls = []
-
-        def fake_run(args, **kw):
-            calls.append(args[1])          # ["gau", <root>]
-            return types.SimpleNamespace(stdout="")
-
-        with mock.patch.object(recon, "which", return_value="/usr/bin/gau"), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            recon._gau_urls(scope, log=lambda *a: None)
-        return calls
-
-    def test_multi_label_tld_not_truncated(self):
-        roots = self._roots_for(["*.example.co.uk"], ["https://app.example.co.uk/"])
-        self.assertIn("example.co.uk", roots)
-        self.assertNotIn("co.uk", roots)
-
-    def test_ip_seed_not_truncated(self):
-        roots = self._roots_for(["10.0.0.0/8"], ["http://10.0.0.1:8080/"])
-        self.assertNotIn("0.1", roots)
+class GauDisabledTests(unittest.TestCase):
+    def test_gau_urls_returns_empty_and_logs_disabled(self):
+        scope = Scope(["*.example.co.uk"], seeds=["https://app.example.co.uk/"])
+        logs = []
+        out = recon._gau_urls(scope, log=logs.append)
+        self.assertEqual(out, {})
+        self.assertTrue(any("gau disabled" in m for m in logs), logs)
 
 
 if __name__ == "__main__":

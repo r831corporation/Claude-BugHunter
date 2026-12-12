@@ -20,7 +20,7 @@ def _prune(responses, items):
     """responses: {(path, has_query): (status, body)}."""
     calls = []
 
-    def fake_probe(url, timeout=12, allow=None):
+    def fake_probe(url, timeout=12, allow=None, policy=None):
         calls.append(url)
         path, _, query = url.partition("app.example.com")[2].partition("?")
         return responses[(path, bool(query))]

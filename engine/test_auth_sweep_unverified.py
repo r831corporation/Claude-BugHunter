@@ -8,7 +8,7 @@ response at all. A sweep that reached no handler, or probed nothing, read as a
 passed access-control check.
 """
 import unittest
-import urllib.error
+from types import SimpleNamespace
 from unittest import mock
 
 import recon
@@ -19,20 +19,17 @@ SPEC = {"security": [{"key": []}],
 
 
 def _sweep(codes, spec=SPEC):
-    """Run the sweep with each probe answering the next status in `codes`."""
+    """Run the sweep with each probe answering the next status in `codes`.
+
+    Probes go through transport.request now, which returns a status for every
+    outcome (0 = no response) instead of raising — so the fake is a flat table."""
     answers = iter(codes)
     logs = []
 
-    class Opener:
-        def open(self, req, timeout=10):
-            code = next(answers)
-            if code == 0:
-                raise OSError("connection refused")
-            if code in (200, 201, 202, 204):
-                return mock.Mock(status=code)
-            raise urllib.error.HTTPError(req.full_url, code, "x", {}, None)
+    def fake_request(url, **kwargs):
+        return SimpleNamespace(status=next(answers))
 
-    with mock.patch.object(recon, "_OPENER", Opener()), mock.patch("time.sleep"):
+    with mock.patch.object(recon.T, "request", fake_request), mock.patch("time.sleep"):
         broken = recon.auth_enforcement_sweep(spec, BASE, log=logs.append)
     return broken, "\n".join(logs)
 

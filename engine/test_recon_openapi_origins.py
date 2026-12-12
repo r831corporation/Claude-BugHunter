@@ -20,7 +20,7 @@ class PlatformReconPort(unittest.TestCase):
         scope = Scope(["127.0.0.1/32"], seeds=["http://127.0.0.1:8443"])
         probed = []
 
-        def fake_probe(url, allow=None):
+        def fake_probe(url, allow=None, policy=None):
             probed.append(url)
             if url.endswith("/robots.txt"):
                 return 200, "User-agent: *\nDisallow: /admin/\n"
@@ -37,7 +37,7 @@ class OpenapiOrigin(unittest.TestCase):
         scope = Scope(["api.example.com"], seeds=["https://api.example.com/v1/app?tab=1"])
         probed = []
 
-        def fake_probe(url, allow=None):
+        def fake_probe(url, allow=None, policy=None):
             probed.append(url)
             return 0, ""
 
@@ -59,7 +59,7 @@ class OpenapiMalformedSpec(unittest.TestCase):
             },
         }
 
-        def fake_probe(url, allow=None):
+        def fake_probe(url, allow=None, policy=None):
             if url.endswith("/openapi.json"):
                 return 200, json.dumps(spec)
             return 0, ""

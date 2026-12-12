@@ -145,7 +145,7 @@ class AuthorizationPolicy:
     # ------------------------------------------------------------------ DNS/IP
     def _resolve(self, host: str, port: int, host_is_ip: bool):
         if host_is_ip:
-            return [(host, port)]
+            return [(host, port)], None
         try:
             infos = self._getaddrinfo(host, port, family=socket.AF_UNSPEC,
                                       type=socket.SOCK_STREAM)

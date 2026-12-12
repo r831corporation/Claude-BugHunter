@@ -1,15 +1,18 @@
-"""default_fetch's stdlib fallback must keep the body of a 4xx/5xx response.
+"""default_fetch must keep the body of a 4xx/5xx response.
 
-`requests` is an optional extra, so the urllib path is the default install. urllib
-raises HTTPError for every non-2xx status; the body (a DB error page on a 500, a
-reflected payload on a 404) is on that error object and has to reach the oracle.
+Fetches go through the central pinned-IP transport now, so this test stands up a
+real local HTTP server and authorizes it via AuthorizationPolicy (loopback IP
+literal covered by an in-scope rule + audit file). urllib/http.client surface
+the body (a DB error page on a 500, a reflected payload on a 404) on the
+response object and it has to reach the oracle.
 """
-import sys
+import os
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest import mock
 
+import authorization
 import verifier
 
 _SQL_PAGE = b"<h1>Error</h1>You have an error in your SQL syntax near ''' at line 1"
@@ -40,23 +43,41 @@ class _Scope:
         return None
 
 
+class _PolicyScope:
+    """Scope stub for AuthorizationPolicy: only the loopback literal is in scope."""
+    name = "loopback-test"
+    out_of_scope = []
+
+    def in_scope_host(self, host):
+        return host == "127.0.0.1"
+
+    def reject_reason(self, url):
+        return None
+
+
 class StdlibFetchKeepsErrorBody(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.srv = HTTPServer(("127.0.0.1", 0), _Handler)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        fd, cls._audit_path = tempfile.mkstemp(prefix="verifier-audit-", suffix=".jsonl")
+        os.close(fd)
+        cls.policy = authorization.AuthorizationPolicy(
+            scope=_PolicyScope(), audit_path=cls._audit_path)
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
         cls.srv.server_close()
+        try:
+            os.unlink(cls._audit_path)
+        except OSError:
+            pass
 
     def _run(self, vuln_class, request):
         f = {"vuln_class": vuln_class, "url": self.base + "/", "request": request}
-        # Simulate the default install: `requests` is not importable.
-        with mock.patch.dict(sys.modules, {"requests": None}):
-            verifier.capture_exchange(f, verifier.default_fetch, _Scope())
+        verifier.capture_exchange(f, _Scope(), policy=self.policy)
         verifier.corroborate(f)
         return f
 

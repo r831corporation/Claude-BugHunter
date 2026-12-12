@@ -1,11 +1,12 @@
-"""The autopilot ledger may only record a negative for an item a hunt agent tested.
+"""Ledger negatives may only come from items a hunt agent actually tested.
 
-state["tested"] also holds items the hunt loop never sent to an agent: ones it
-refused as out of scope (e.g. an exclusion added to scope.json before a resumed
-run) and ones it skipped via the ledger itself. report() passed that whole list
-to memory.record_run(), which wrote a (stack, class) negative for each. Five
-such rows make the class "dead", and every later engagement on that stack then
-skips the class without testing it.
+HISTORICAL NOTE: this file used to drive engine.hunt() end-to-end. Live hunt is
+now fail-closed (`live-agents-disabled`) until agent/shell/MCP egress is contained
+by AuthorizationPolicy, so the hunt->ledger path is dormant. These tests now pin
+the fail-closed contract: a disabled hunt dispatches nothing, preserves the
+worklist, and report() writes no negatives for items that were never sent. The
+skip_decision/record_run units remain covered by the memory test files; restore
+the end-to-end cases when live agents return.
 """
 import json
 import os
@@ -42,31 +43,33 @@ class LedgerNegativesOnlyForHuntedItems(unittest.TestCase):
         e.eng.state["targets"] = [{"host": "www.t.test", "tech": ["nginx"]}]
         return e
 
-    def test_out_of_scope_refusals_are_not_negatives(self):
-        # Run 1 mapped five hosts; before the resumed run the program excluded them.
+    def _negatives(self):
+        path = os.path.join(os.environ["BUGHUNTER_MEMORY_DIR"], "negatives.jsonl")
+        return memory._read(path) if os.path.exists(path) else []
+
+    def test_disabled_hunt_dispatches_nothing_and_preserves_worklist(self):
         hosts = [f"h{i}.t.test" for i in range(memory.DEAD_CLASS_THRESHOLD)]
-        e = self._engine([])
+        e = self._engine(hosts)   # every mapped host excluded from scope
         e.eng.add_surface([{"url": f"http://{h}/api?id=1", "param": "id", "vuln_class": "idor"}
                            for h in hosts])
-        e = self._engine(hosts)
         with mock.patch.object(e, "_hunt_agent", side_effect=AssertionError("must not hunt")):
             e.hunt()
         e.report()
-
-        negs = memory._read(os.path.join(os.environ["BUGHUNTER_MEMORY_DIR"], "negatives.jsonl"))
-        self.assertEqual(negs, [], "a refused, never-sent item was recorded as a negative")
+        self.assertEqual(self._negatives(), [],
+                         "a never-dispatched item was recorded as a negative")
+        self.assertTrue(e.eng.worklist(), "disabled hunt consumed the worklist")
         d = memory.skip_decision("new.t.test", ["nginx"],
                                  {"url": "http://new.t.test/x", "param": "id", "vuln_class": "idor"})
         self.assertFalse(d["skip"], d)
 
-    def test_hunted_clean_item_is_still_a_negative(self):
+    def test_disabled_hunt_with_clean_ledger_still_writes_no_negatives(self):
         e = self._engine([])
         e.eng.add_surface([{"url": "http://a.t.test/api?id=1", "param": "id", "vuln_class": "idor"}])
-        with mock.patch.object(e, "_hunt_agent", return_value={"vulnerable": False}):
+        with mock.patch.object(e, "_hunt_agent", side_effect=AssertionError("must not hunt")):
             e.hunt()
         e.report()
-        negs = memory._read(os.path.join(os.environ["BUGHUNTER_MEMORY_DIR"], "negatives.jsonl"))
-        self.assertEqual([(n["host"], n["vuln_class"]) for n in negs], [("a.t.test", "idor")])
+        self.assertEqual(self._negatives(), [],
+                         "disabled hunt fabricated a negative for an untested item")
 
     def test_ledger_skipped_item_is_not_a_new_negative(self):
         mem = os.environ["BUGHUNTER_MEMORY_DIR"]
@@ -76,7 +79,7 @@ class LedgerNegativesOnlyForHuntedItems(unittest.TestCase):
         e = self._engine([])
         e.eng.add_surface([{"url": "http://b.t.test/api?id=1", "param": "id", "vuln_class": "idor"}])
         with mock.patch.object(e, "_hunt_agent", side_effect=AssertionError("must not hunt")):
-            e.hunt()                                # skipped as dead-class
+            e.hunt()                                # disabled before any ledger skip
         e.report()
         self.assertEqual(len(memory._read(os.path.join(mem, "negatives.jsonl"))), before)
 

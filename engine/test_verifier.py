@@ -10,6 +10,7 @@ Hard guarantees under test:
   - Uncovered classes pass through as n/a with no demotion.
 """
 import unittest
+from unittest import mock
 import verifier
 
 
@@ -32,14 +33,26 @@ class _Scope:
 
 
 class _Fetch:
-    """Records every request; returns a canned (status, headers, location, body)."""
+    """Records every request; returns a canned (status, headers, location, body).
+
+    Patched in as verifier.default_fetch — capture_exchange always fetches through
+    the central transport now, so the seam is the module-level fetch, not a
+    per-call callable."""
     def __init__(self, table):
         self.table = table        # url -> (status, headers, location, body)
-        self.calls = []           # list of (method, url)
+        self.calls = []           # list of urls requested
 
-    def __call__(self, url, method="GET"):
-        self.calls.append((method, url))
-        return self.table.get(url, (0, {}, None, ""))
+    def __call__(self, url, timeout=15, policy=None):
+        self.calls.append(url)
+        status, headers, location, body = self.table.get(url, (0, {}, None, ""))
+        meta = {"error": None if status else "no response", "denied": False}
+        return status, headers, location, body, meta
+
+
+def _capture(f, fetch, scope, **kw):
+    """capture_exchange with default_fetch swapped for the canned table."""
+    with mock.patch.object(verifier, "default_fetch", fetch):
+        return verifier.capture_exchange(f, scope, **kw)
 
 
 class CaptureTests(unittest.TestCase):
@@ -51,7 +64,7 @@ class CaptureTests(unittest.TestCase):
                          None, body)})
         f = {"vuln_class": "lfi", "url": "http://target.test/f?x=1",
              "request": "GET /f?x=../../etc/passwd"}
-        verifier.capture_exchange(f, fetch, _Scope(), max_body=512)
+        _capture(f, fetch, _Scope(), max_body=512)
         ex = f["exchange"]
         self.assertEqual(ex["status"], 200)
         self.assertEqual(ex["request_line"], "GET /f?x=../../etc/passwd")
@@ -67,7 +80,7 @@ class CaptureTests(unittest.TestCase):
         fetch = _Fetch({})
         f = {"vuln_class": "lfi", "url": "http://evil.test/f",
              "request": "GET /f?x=../../etc/passwd"}
-        verifier.capture_exchange(f, fetch, _Scope(deny=("evil.test",)))
+        _capture(f, fetch, _Scope(deny=("evil.test",)))
         self.assertEqual(fetch.calls, [])                 # never sent
         self.assertEqual(f.get("exchange", {}).get("skipped"), "out-of-scope")
 
@@ -75,15 +88,16 @@ class CaptureTests(unittest.TestCase):
         fetch = _Fetch({"http://target.test/d": (200, {}, None, "ok")})
         f = {"vuln_class": "idor", "url": "http://target.test/d",
              "request": "DELETE /d/5"}
-        verifier.capture_exchange(f, fetch, _Scope())
-        # a non-GET winning request is never re-issued; no DELETE anywhere
-        self.assertNotIn("DELETE", [m for m, _ in fetch.calls])
+        _capture(f, fetch, _Scope())
+        # a non-GET winning request is never re-issued; no fetch at all
+        self.assertEqual(fetch.calls, [])
+        self.assertEqual(f.get("exchange", {}).get("skipped"), "non-idempotent-request")
 
 
 class CorroborateTests(unittest.TestCase):
     def _cap(self, vuln_class, request, table, url="http://target.test/x"):
         f = {"vuln_class": vuln_class, "url": url, "request": request}
-        verifier.capture_exchange(f, _Fetch(table), _Scope())
+        _capture(f, _Fetch(table), _Scope())
         verifier.corroborate(f)
         return f
 
@@ -154,7 +168,7 @@ class CorroborateTests(unittest.TestCase):
         # a dict that looks like a state object must be untouched beyond the two tags
         f = {"vuln_class": "idor", "url": "http://target.test/x", "request": "GET /x",
              "severity": "high"}
-        verifier.capture_exchange(f, _Fetch({"http://target.test/x": (200, {}, None, "ok")}), _Scope())
+        _capture(f, _Fetch({"http://target.test/x": (200, {}, None, "ok")}), _Scope())
         before = f.get("severity")
         verifier.corroborate(f)
         self.assertEqual(f["severity"], before)            # severity untouched
@@ -171,7 +185,7 @@ class FullResponseOracleTests(unittest.TestCase):
     def _cap(self, vuln_class, request, status, location, body):
         f = {"vuln_class": vuln_class, "url": "http://target.test/x", "request": request}
         url = verifier.parse_get(request, f["url"])[0]
-        verifier.capture_exchange(f, _Fetch({url: (status, {}, location, body)}), _Scope())
+        _capture(f, _Fetch({url: (status, {}, location, body)}), _Scope())
         verifier.corroborate(f)
         return f
 
