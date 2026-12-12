@@ -133,12 +133,18 @@ live targets. Known limitations: two errors appear **only on Windows** — a soc
 limitations pending confirmation on Linux CI, not regressions.
 
 ## Status
-The fail-closed enforcement (authorization policy, pinned-IP transport, disabled
-agent/enumerator egress, HMAC audit trail, trust-root validation) is **implemented and
-tested on the `homologacao` branch — it is NOT operationally approved**. Still pending:
-final static review of the combined diff, Linux confirmation of the two Windows test
-errors, and controlled functional validation in an isolated environment. Promotion to
-`main` is manual.
+**Homologation milestone closed — 12/12/2026, commit `5472799`.** The technical
+implementation of the fail-closed enforcement (authorization policy, pinned-IP
+transport, disabled agent/enumerator egress, HMAC audit trail, trust-root
+validation) is complete on the `homologacao` branch: static review passed with
+documented low-severity caveats, the automated suite passed on Linux
+(Python 3.9 and 3.12, `engine/` + `tests/`), and controlled functional
+validation passed 25/25 loopback checks (scope, policy, redirects, subprocess
+isolation, HMAC audit integrity, fail-closed behavior).
+
+This is **NOT operational approval**: promotion to `main`, use in real
+engagements, and reactivation of agents/MCP remain pending explicit decisions.
+Promotion to `main` is manual.
 
 ## Why this and not more skills
 The measured result (`eval/`): skills add ~0 capability on benchmarkable tasks — the base model
