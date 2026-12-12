@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
+from authorization import AuthorizationDecision, AuthorizationPolicy
+
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 DEFAULT_MAX_BYTES = 2_000_000
@@ -206,6 +208,19 @@ def _redirect_request(method: str, status: int, data):
     return method, data
 
 
+def _denied(url: str, method: str, reason: str,
+            history=()) -> TransportResponse:
+    """A policy-level refusal is a DENIAL, not a fetch failure: it carries a real
+    AuthorizationDecision(allowed=False) so callers can tell 'the policy said
+    no' apart from 'the wire failed'."""
+    return TransportResponse(
+        status=0, headers={}, body=b"", text="", url=url, final_url=url,
+        method=method, error=reason,
+        decision=AuthorizationDecision(allowed=False, reason=reason,
+                                       method=method),
+        history=tuple(history))
+
+
 def request(url: str, method: str = "GET", *, headers=None, data=None,
             timeout=15, max_bytes=DEFAULT_MAX_BYTES, max_redirects=0,
             policy=None, context="transport") -> TransportResponse:
@@ -213,8 +228,11 @@ def request(url: str, method: str = "GET", *, headers=None, data=None,
     cada salto passa por uma nova autorização (DNS/IP/auditoria) no loop."""
     pol = policy
     if pol is None:
-        return TransportResponse(status=0, url=url, final_url=url, method=method,
-                                 error="authorization policy is not configured")
+        return _denied(url, (method or "GET").upper(),
+                       "authorization policy is not configured")
+    if not isinstance(pol, AuthorizationPolicy):
+        return _denied(url, (method or "GET").upper(),
+                       "policy is not an AuthorizationPolicy")
 
     current = url
     current_method = (method or "GET").upper()
@@ -227,11 +245,8 @@ def request(url: str, method: str = "GET", *, headers=None, data=None,
         try:
             decision = pol.authorize(current, method=current_method, context=context)
         except Exception as e:
-            return TransportResponse(
-                status=0, headers={}, body=b"", text="", url=current, final_url=current,
-                method=current_method, error=f"authorization error: {e}",
-                history=tuple(history),
-            )
+            return _denied(current, current_method, f"authorization error: {e}",
+                           history=history)
         if not decision.allowed:
             return TransportResponse(
                 status=0, headers={}, body=b"", text="", url=current, final_url=current,
@@ -273,6 +288,8 @@ def is_authorized(target: str, scheme: Optional[str] = None, method: str = "GET"
     pol = policy
     if pol is None:
         return False, "authorization policy is not configured"
+    if not isinstance(pol, AuthorizationPolicy):
+        return False, "policy is not an AuthorizationPolicy"
     decision = pol.authorize(target, method=method, scheme=scheme,
                              context="is_authorized")
     return decision.allowed, decision.reason

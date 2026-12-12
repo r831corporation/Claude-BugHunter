@@ -6,6 +6,21 @@ versioning is loosely [SemVer](https://semver.org/) at the bundle level.
 
 ## [Unreleased]
 
+### Security
+- **`engine/`: fail-closed egress enforcement.** All engine network I/O now goes through
+  `authorization.py` + `transport.py`: scheme/host/port validation, DNS resolution with
+  every returned IP checked against the engagement `Scope`, pinned-IP connects (no
+  re-resolution, `Host`/SNI preserved), per-hop redirect re-authorization, sensitive-header
+  stripping on cross-origin hops, and bounded decompression. Live agents, MCP/Burp and the
+  `gau`/`katana`/passive-enumeration subprocess paths are disabled (`live-agents-disabled`);
+  the unsafe-egress reactivation path was removed. Audit trail (`security-audit.jsonl`)
+  never persists URL paths — correlation uses keyed `path_hmac` (HMAC-SHA256, key in
+  `security-audit.jsonl.key`, never committed); missing/corrupt key or audit failure denies.
+  `AuthorizationPolicy` refuses empty/catch-all scopes at construction, binds policy to
+  scope at every entry point, writes a `policy-init` record before authorizing, and treats
+  `getaddrinfo` injection as test-only (`allow_test_hooks=True`). See `engine/README.md`.
+  **Status: implemented and unit-tested on `homologacao`; not yet operationally approved.**
+
 ### Fixed
 - **`engine/memory.py`: take the vuln class from the last key field and sanitize the rollup
   host.** `_parse_key` split on the first `|`, so a `|` in the URL shifted the fields and a

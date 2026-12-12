@@ -23,9 +23,20 @@ from collections import Counter
 from urllib.parse import urljoin, urlparse
 
 import transport as T
+from authorization import scope_is_bound
 
 MAX_REDIRECTS = 5
 MAX_BODY = 2_000_000
+
+
+def _bound(scope, policy, log):
+    """Fail-closed guard: the policy must belong to the same scope object the
+    caller filters with, else the operation is refused before any request."""
+    if scope_is_bound(scope, policy):
+        return True
+    log("scope/policy mismatch — refusing to probe (policy belongs to a "
+        "different engagement scope)")
+    return False
 
 
 def _walk(fetch_one, url, allow):
@@ -148,6 +159,8 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print, po
     """Deterministically map the in-scope surface. Returns (surface_items, oos_hosts).
     seeds: explicit seed URLs (e.g. OSINT-discovered live hosts); defaults to scope.seeds.
     interesting_only filters out marketing/content pages, keeping real attack surface."""
+    if not _bound(scope, policy, log):
+        return [], []
     found_rel, found_abs, forms, js_urls, secrets = set(), set(), [], set(), []
     seed_base = ""
     for seed in (seeds or scope.seeds):
@@ -470,6 +483,8 @@ def prune_inert_params(items, log=print, scope=None, policy=None):
 
     With a scope, in-scope redirects (http->https, trailing-slash/canonical) are followed so a live
     parameterized endpoint behind a redirect is not mis-judged inert and silently dropped."""
+    if not _bound(scope, policy, log):
+        return items                     # cannot verify -> keep everything, drop nothing
     allow = scope.in_scope_host if scope is not None else None
     kept, dead, inert, unjudged, base_cache = [], 0, 0, 0, {}
     marker = "zq9k7xp"
@@ -668,6 +683,8 @@ def platform_recon(scope, log=print, policy=None):
     import json as _json
     from urllib.parse import urlparse
     items, seen = [], set()
+    if not _bound(scope, policy, log):
+        return items
     for seed in scope.seeds:
         base = _seed_origin(seed)                   # keeps the port (#293); '' if unparseable
         if not base or base in seen:
@@ -727,6 +744,8 @@ def openapi_recon(scope, log=print, *, allow_intrusive=False, policy=None):
     units — the ideal deterministic recon for an API host. Returns already-expanded surface items."""
     import json as _json
     items, seen = [], set()
+    if not _bound(scope, policy, log):
+        return items
     for seed in scope.seeds:
         host = _seed_origin(seed)                   # origin only — never append onto a seed path/query (#278)
         if not host or host in seen or not scope.in_scope_host(host):
@@ -778,6 +797,8 @@ def gather_params(scope, log=print, max_items=80, policy=None):
     until egress is contained; remaining params are scope/noise-filtered into
     (endpoint,param) pairs, then inertness-pruned via the authorized transport."""
     from urllib.parse import urlparse, parse_qs
+    if not _bound(scope, policy, log):
+        return []
     src = {}
     for u, s in _gau_urls(scope, log).items():
         src.setdefault(u, s)

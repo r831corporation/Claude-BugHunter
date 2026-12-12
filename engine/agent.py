@@ -5,78 +5,31 @@ the orchestrator, scope, and state are deterministic code.
 
 Engine = headless `claude -p`: skills auto-activate, Burp MCP is the hands. Agents
 are asked to end with a fenced ```json``` block which we parse into structured data.
+
+LIVE AGENT EXECUTION IS DISABLED. A subprocess/MCP agent's egress is not contained
+by AuthorizationPolicy — no flag re-enables it in this version. Reintroduction
+requires an architecture that proves egress containment first.
 """
 import json
 import os
 import re
-import subprocess
-import time
 
 ENGINE = os.path.dirname(os.path.abspath(__file__))
-MCP_CONFIG = os.path.join(ENGINE, "burp-mcp.json")
-BURP_TOOLS = [
-    "mcp__burp__send_http1_request", "mcp__burp__send_http2_request",
-    "mcp__burp__get_collaborator_interactions", "mcp__burp__generate_collaborator_payload",
-]
-# Local-only shell helpers. Network-capable commands (curl, python, wget, openssl
-# s_client, nc, etc.) are intentionally absent: agent egress is not contained by
-# AuthorizationPolicy, so run_agent stays disabled unless explicitly unsafed.
-SHELL_TOOLS = ["Bash(jq:*)", "Bash(base64:*)"]
 
 
-def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, timeout=600,
-              allow_unsafe_egress=False, allow_mcp=False):
-    """Dispatch an LLM agent. DISABLED by default: agent shell/MCP egress is not
-    contained by AuthorizationPolicy. Even when explicitly enabled, network-capable
-    shell tools stay out and Burp MCP only loads on an explicit allow_mcp=True —
-    the mere existence of burp-mcp.json never enables external tools."""
-    if not allow_unsafe_egress:
-        return {"result": "", "error": "live-agents-disabled",
-                "duration_s": 0.0}
-    # skills OFF by default: the eval showed they add ~0 capability but cost ~12-15k tokens/agent.
-    use_mcp = bool(allow_mcp and os.path.exists(MCP_CONFIG))
-    config = MCP_CONFIG if use_mcp else '{"mcpServers":{}}'
-    allowed_tools = list(SHELL_TOOLS) + (BURP_TOOLS if use_mcp else [])
-    cmd = ["claude", "-p", task,
-           "--mcp-config", config, "--strict-mcp-config",
-           "--allowedTools", " ".join(allowed_tools),
-           "--max-turns", str(max_turns), "--model", model,
-           "--output-format", "json"]
-    if not skills_on:
-        cmd.append("--disable-slash-commands")
-    t0 = time.time()
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"result": "", "error": "timeout", "duration_s": round(time.time() - t0, 1)}
-    except (FileNotFoundError, OSError) as e:
-        # e.g. the `claude` CLI isn't installed / not on PATH — return a structured
-        # error instead of raising, so a single missing binary can't crash the phase.
-        return {"result": "", "error": f"exec:{e}", "duration_s": round(time.time() - t0, 1)}
-    try:
-        d = json.loads(p.stdout)
-        res = d.get("result") or ""
-        # usage-limit / API errors come back as a short result with no real work.
-        # An answer that carries a verdict is real work, even when it names a usage
-        # or session limit (a coupon usage-limit bypass is a finding, not a limit).
-        limited = "usage limit" in res.lower() or "session limit" in res.lower()
-        if limited and (d.get("is_error") or p.returncode or extract_json(res) is None):
-            return {"result": res, "error": "rate-limited", "duration_s": round(time.time() - t0, 1)}
-        error = None
-        if d.get("is_error"):
-            error = d.get("subtype") or "agent-error"
-        elif p.returncode:
-            error = f"exit:{p.returncode}"
-        return {"result": res, "cost_usd": d.get("total_cost_usd"),
-                "num_turns": d.get("num_turns"), "error": error,
-                "duration_s": round(time.time() - t0, 1)}
-    except Exception as e:
-        return {"result": p.stdout[:300], "error": f"parse:{e}", "duration_s": round(time.time() - t0, 1)}
+def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, timeout=600):
+    """Dispatch an LLM agent — DISABLED, unconditionally.
+
+    There is no opt-in flag: agent shell and MCP egress cannot be contained by
+    AuthorizationPolicy, so allowing subprocess/MCP here would create an
+    uncontrolled network path around the enforcement. Returns a structured
+    error; deterministic engine phases do not depend on this function."""
+    return {"result": "", "error": "live-agents-disabled", "duration_s": 0.0}
 
 
 # What a JSON container looks like right after its opening bracket. A bracket
 # not followed by one of these is prose (e.g. "payload {x"), not a container.
-_OPENS_JSON = re.compile(r'\{\s*["}]|\[\s*(?:[\]\[{"0-9-]|true|false|null|NaN|Infinity)')
+_OPENS_JSON = re.compile(r'\{\s*["}]|\[\s*(?:[\][{"0-9-]|true|false|null|NaN|Infinity)')
 
 
 def extract_json(text):
@@ -135,4 +88,5 @@ if __name__ == "__main__":
     assert extract_json('text {"x": "y"} more') == {"x": "y"}
     assert extract_json("no json here") is None
     assert extract_json('first {"a":1} then ```json\n{"b":2}\n```') == {"b": 2}  # prefers fenced/last
+    assert run_agent("anything")["error"] == "live-agents-disabled"
     print("agent.py extractor self-test: PASS")

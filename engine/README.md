@@ -38,7 +38,7 @@ automation points. It does **not** try to test everything itself; active hunting
 | `skill_map.py` | **arsenal categorization** — maps each `(endpoint\|param, class)` → the specific `hunt-*` skill(s) **actually installed** in `~/.claude/skills`, plus a curl-first starter probe. Tech-stack skills (`hunt-nextjs`, `hunt-nodejs`…) mapped from the fingerprint. |
 | `osint.py` | **separate/optional** — per-target service/tech probe over the authorized transport, reused by recon. Passive subdomain enumeration and standalone probing are disabled until egress is contained (run via `engine` with an authorized scope). |
 | `state.py` | persistent, resumable engagement store (`state.json` + `evidence/` + `engine.log` + `arsenal.md` + `report.md`). |
-| `agent.py` | headless `claude -p` dispatch + JSON extraction. **Disabled by default** (`live-agents-disabled`) — shell/MCP egress is not contained. `allow_unsafe_egress`/`allow_mcp` remain explicit unsafe overrides for future contained integration. |
+| `agent.py` | headless `claude -p` dispatch + JSON extraction. **Disabled unconditionally** (`live-agents-disabled`) — the unsafe-egress/MCP reactivation path was **removed entirely**; it can only return in an architecture that proves egress containment. `extract_json` remains for offline use. |
 | `engine.py` | the orchestrator: phases, scope enforcement, ranking, the map, parallel hunt/validate, candidate→confirm, report. |
 
 ## The map (the default deliverable)
@@ -74,10 +74,34 @@ Key flags: `--hunt` (opt into agents) · `--allow-intrusive` (default OFF = read
 
 ## Safety
 - **Fail-closed egress** — every network request is authorized by `AuthorizationPolicy`
-  against the engagement `Scope` (scheme/host/port + all resolved IPs), audited to
-  `security-audit.jsonl` (target logged without query/fragment), and transported only to
+  against the engagement `Scope` (scheme/host/port + all resolved IPs), transported only to
   the approved IP. Redirects re-authorize each hop; audit failure denies; intrusive methods
   are blocked unless explicitly allowed.
+- **Policy ↔ scope binding** — any function that takes both a `scope` and a `policy`
+  (`platform_recon`, `openapi_recon`, `spa_recon`, `gather_params`, `prune_inert_params`,
+  `probe_hosts`, `osint`, `capture_exchange`) refuses the pair when the policy was built for
+  a different scope object — an operation can never be authorized by a foreign policy.
+- **Scope validated at construction** — `AuthorizationPolicy` raises `ValueError` for a
+  missing scope, empty `in_scope`, or catch-all rules (`*`, `re:` patterns that match every
+  host, `0.0.0.0/0`, `::/0`). An accidentally-permissive policy cannot be built.
+- **Audit trail (`security-audit.jsonl`)** — lives in the engagement dir
+  (`<base>/<name>/`). A `policy-init` record (scope name, `in_scope`, `out_of_scope`,
+  `allow_intrusive`) is written **before** the first authorization decision; if it cannot
+  be written, everything is denied. The URL **path is never persisted** — it can carry
+  tokens, magic links or e-mails. Each decision stores `path_hmac`, an HMAC-SHA256 of the
+  path that correlates repeated requests to the same path while the audit key is unchanged.
+- **Audit key (`security-audit.jsonl.key`)** — created automatically next to the audit log
+  (32 random bytes, mode `0600` where the OS supports it) on first use, or supplied via
+  `audit_key=`. **Protect it like the audit log itself**: it is covered by `*.key` in
+  `.gitignore`, must never be committed, and should only live in access-controlled storage.
+  If the key is lost, old `path_hmac` values can never be recomputed — correlation with
+  past records is gone (the records themselves remain). Rotate by deleting the audit file
+  and its `.key` together. A missing, short or corrupt key — or any audit write failure —
+  **denies authorization**; there is no fallback to an unkeyed hash.
+- **`getaddrinfo` is test-only** — injecting a resolver requires `allow_test_hooks=True`;
+  production code must leave it unset so real DNS is used.
+- **`allow_intrusive` is explicit and audited** — POST/PUT/PATCH/DELETE stay blocked unless
+  the operator passes the flag; the choice is recorded in `policy-init`.
 - **Read-only by default** — hunt/validate agents are told: in-scope hosts only (never
   third-party, even to prove a finding), and no state-changing actions (no emails/writes/
   deletes/cache-purge, don't exercise exposed creds). `--allow-intrusive` lifts this.
@@ -97,6 +121,24 @@ Key flags: `--hunt` (opt into agents) · `--allow-intrusive` (default OFF = read
   body (fail-closed allowlist drops anything target-shaped). It only **ranks** class
   suggestions by past hit-rate for the operator — it never auto-fires, and scope, the
   corroborator, and the 7-Question gate still apply.
+
+## Tests
+```bash
+cd engine && python -m unittest discover -s . -p "test_*.py"   # engine suite (396 tests)
+cd .. && PYTHONPATH=".;engine" python -m unittest discover -s tests   # repo suite (260 tests)
+```
+All tests run offline with mocked transport/DNS — no external network, agents, MCPs or
+live targets. Known limitations: two errors appear **only on Windows** — a socket reset
+(`WinError 10053`) and a symlink privilege error (`WinError 1314`); both are environment
+limitations pending confirmation on Linux CI, not regressions.
+
+## Status
+The fail-closed enforcement (authorization policy, pinned-IP transport, disabled
+agent/enumerator egress, HMAC audit trail, trust-root validation) is **implemented and
+tested on the `homologacao` branch — it is NOT operationally approved**. Still pending:
+final static review of the combined diff, Linux confirmation of the two Windows test
+errors, and controlled functional validation in an isolated environment. Promotion to
+`main` is manual.
 
 ## Why this and not more skills
 The measured result (`eval/`): skills add ~0 capability on benchmarkable tasks — the base model

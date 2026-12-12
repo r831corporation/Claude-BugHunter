@@ -8,9 +8,13 @@ Host e TLS SNI do host autorizado.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
+import re
+import secrets
 import socket
 import threading
 from dataclasses import dataclass
@@ -75,37 +79,186 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _audit_target(decision: "AuthorizationDecision") -> str:
-    """scheme://host:port + path only — drops query/fragment/userinfo so tokens
-    or PII in the URL are not persisted to the audit log. Host/port/scheme fields
-    are already stored separately for traceability."""
-    if not decision.host:
-        return ""
-    path = ""
+def _decision_path(decision: "AuthorizationDecision") -> str:
+    """Raw URL path of the decision target — used ONLY as HMAC input, never
+    persisted. Query, fragment and userinfo are already excluded by urlsplit."""
     try:
         t = decision.target or ""
         norm = t if ("://" in t or t.startswith("//")) else "//" + t
-        path = urlsplit(norm).path or ""
+        return urlsplit(norm).path or ""
     except Exception:
-        path = ""
-    if path and not path.startswith("/"):
-        path = "/" + path
-    return f"{decision.scheme}://{decision.host}:{decision.port}{path}"
+        return ""
+
+
+def _audit_target(decision: "AuthorizationDecision") -> str:
+    """scheme://host:port ONLY — the path is never persisted (it can carry
+    tokens, reset links, emails or other secrets). Path correlation is provided
+    separately by the keyed `path_hmac` field. Host/port/scheme stay readable
+    for traceability."""
+    if not decision.host:
+        return ""
+    return f"{decision.scheme}://{decision.host}:{decision.port}"
+
+
+# Probe hosts used to detect `re:` scope rules that match (almost) everything.
+# A legitimate scoped regex names a specific environment and cannot match all
+# of these unrelated shapes at once.
+_CATCH_ALL_PROBES = ("a", "example.com", "127.0.0.1", "::1", "0", "-")
+
+
+def _is_catch_all_rule(rule) -> bool:
+    """True when an in_scope rule authorizes effectively every host: empty or
+    pure-wildcard rules, catch-all CIDRs (/0) and `re:` patterns that match all
+    probe hosts. Bare domains and `*.domain` rules cannot be catch-all."""
+    r = (rule or "").strip().lower()
+    if not r or set(r) <= {"*"}:
+        return True
+    if r.startswith("re:"):
+        try:
+            rx = re.compile(r[3:], re.IGNORECASE)
+        except re.error:
+            return False          # a bad regex fails closed inside _match
+        return all(rx.search(h) for h in _CATCH_ALL_PROBES)
+    try:
+        return ipaddress.ip_network(r, strict=False).prefixlen == 0
+    except ValueError:
+        return False
+
+
+def scope_is_bound(scope, policy) -> bool:
+    """True when no explicit scope was given, no policy was given, or the policy
+    belongs to that exact scope object. Callers that take both a `scope` and a
+    `policy` must enforce this so an operation can never be authorized by a
+    policy built for a different engagement."""
+    if scope is None or policy is None:
+        return True
+    return getattr(policy, "scope", None) is scope
 
 
 class AuthorizationPolicy:
-    """Política fail-closed: sem escopo, sem DNS/IP aprovado, sem auditoria => nega."""
+    """Política fail-closed: sem escopo, sem DNS/IP aprovado, sem auditoria => nega.
+
+    `audit_path` é OBRIGATÓRIO para autorizar: sem ele `_audit()` falha e toda
+    decisão `allowed` é convertida em `denied` (fail-closed). Uma policy sem
+    audit_path é válida como objeto, mas nunca autoriza tráfego — isso é
+    intencional, não um bug: autorização sem trilha de auditoria não existe.
+
+    A trilha NUNCA persiste o path da URL (pode conter tokens, magic links,
+    e-mails). A correlação é feita por `path_hmac` = HMAC-SHA256(path), cuja
+    chave vive em `<audit_path>.key` (permissão 0600, fora do repositório).
+    A chave nunca é registrada nem incluída em erros. Se a chave estiver
+    ausente, curta demais ou ilegível, `_audit()` falha e a autorização é
+    NEGADA — não existe fallback para hash sem chave. Para rotacionar, apague
+    o arquivo de auditoria e o `.key` juntos.
+
+    O `scope` é validado na construção: `in_scope` vazio, ausente ou contendo
+    regras catch-all (`*`, `re:` que casa tudo, `0.0.0.0/0`, `::/0`) levanta
+    ValueError — uma policy permissiva demais não deve nem existir.
+
+    `getaddrinfo` é um hook exclusivo de TESTES: injeta um resolvedor falso.
+    Em produção ele DEVE permanecer None (socket.getaddrinfo real). Passar um
+    resolvedor sem `allow_test_hooks=True` levanta ValueError.
+
+    `allow_intrusive=True` habilita métodos de escrita (POST/PUT/PATCH/DELETE).
+    É uma decisão explícita do operador, registrada no evento `policy-init`
+    da auditoria antes de qualquer decisão de autorização."""
 
     _ALLOWED_SCHEMES = ALLOWED_SCHEMES
     _ALLOWED_METHODS = ALLOWED_METHODS
+    _AUDIT_KEY_MIN_BYTES = 32
 
     def __init__(self, scope=None, audit_path=None, allow_intrusive=False,
-                 getaddrinfo=None):
+                 getaddrinfo=None, audit_key=None, allow_test_hooks=False):
+        if getaddrinfo is not None and not allow_test_hooks:
+            raise ValueError(
+                "getaddrinfo injection is a test-only hook; pass "
+                "allow_test_hooks=True (never in production code)")
+        self._validate_scope(scope)
         self.scope = scope
         self.audit_path = audit_path
         self.allow_intrusive = bool(allow_intrusive)
         self._getaddrinfo = getaddrinfo or socket.getaddrinfo
+        self._audit_key = self._init_audit_key(audit_path, audit_key)
         self._audit_lock = threading.Lock()
+        self._init_audit_ok = None
+
+    # ------------------------------------------------------------- scope gate
+    @classmethod
+    def _validate_scope(cls, scope):
+        """Reject scopes that cannot prove they restrict traffic: None, missing
+        or empty `in_scope`, or any catch-all rule. Raises ValueError — a
+        permissive-by-accident policy must not be constructed at all."""
+        if scope is None:
+            raise ValueError("AuthorizationPolicy requires a scope")
+        rules = getattr(scope, "in_scope", None)
+        if rules is None:
+            raise ValueError("scope has no inspectable in_scope rules")
+        rules = list(rules)
+        if not rules:
+            raise ValueError("scope has empty in_scope — nothing would be authorized")
+        for rule in rules:
+            if _is_catch_all_rule(rule):
+                raise ValueError(
+                    f"scope contains catch-all rule {rule!r} — refusing to "
+                    "build an effectively unrestricted policy")
+
+    # ------------------------------------------------------------- audit key
+    def _init_audit_key(self, audit_path, audit_key):
+        """Resolve the HMAC key for path identifiers. Returns None when no
+        usable key exists — which makes _audit() fail and therefore denies
+        authorization. Never falls back to an unkeyed hash and never exposes
+        the key material."""
+        if audit_key is not None:
+            if isinstance(audit_key, (bytes, bytearray, memoryview)):
+                key = bytes(audit_key)
+            else:
+                key = str(audit_key).encode("utf-8")
+            return key if len(key) >= self._AUDIT_KEY_MIN_BYTES else None
+        if not audit_path:
+            return None
+        key_path = audit_path + ".key"
+        try:
+            if os.path.exists(key_path):
+                with open(key_path, "rb") as f:
+                    data = f.read().strip()
+                # A short/corrupt key file is NOT silently rotated: correlation
+                # would break and tampering would be masked. Deny instead.
+                return data if len(data) >= self._AUDIT_KEY_MIN_BYTES else None
+            key = secrets.token_bytes(32)
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+            return key
+        except OSError:
+            return None
+
+    def _path_hmac(self, path: str):
+        """Stable, keyed identifier for an URL path. Returns None without a
+        key — the caller treats that as audit failure (denial)."""
+        if self._audit_key is None or not path:
+            return None
+        return hmac.new(self._audit_key, path.encode("utf-8", "replace"),
+                        hashlib.sha256).hexdigest()[:24]
+
+    def _ensure_init_audit(self):
+        """Write the one-time `policy-init` record proving which scope config
+        and intrusive flag authorized traffic. Must succeed BEFORE any
+        authorization decision; failure denies (fail-closed)."""
+        with self._audit_lock:
+            if self._init_audit_ok is not None:
+                return self._init_audit_ok
+        rec = {
+            "ts": _now(),
+            "event": "policy-init",
+            "scope": getattr(self.scope, "name", None),
+            "in_scope": list(getattr(self.scope, "in_scope", []) or []),
+            "out_of_scope": list(getattr(self.scope, "out_of_scope", []) or []),
+            "allow_intrusive": self.allow_intrusive,
+        }
+        ok = self._audit(rec)
+        with self._audit_lock:
+            self._init_audit_ok = ok
+        return ok
 
     # ------------------------------------------------------------------ parse
     def _parse(self, target: str, scheme: Optional[str]):
@@ -185,7 +338,7 @@ class AuthorizationPolicy:
 
     # ------------------------------------------------------------------ audit
     def _audit(self, rec):
-        if not self.audit_path:
+        if not self.audit_path or self._audit_key is None:
             return False
         try:
             path = os.path.abspath(self.audit_path)
@@ -219,6 +372,7 @@ class AuthorizationPolicy:
             "allowed": decision.allowed,
             "reason": decision.reason,
             "target": _audit_target(decision),
+            "path_hmac": self._path_hmac(_decision_path(decision) or "/"),
             "scheme": decision.scheme,
             "host": decision.host,
             "port": decision.port,
@@ -244,6 +398,9 @@ class AuthorizationPolicy:
     def authorize(self, target: str, method: str = "GET", *, scheme: Optional[str] = None,
                   context: str = "") -> AuthorizationDecision:
         method = (method or "GET").upper()
+        if not self._ensure_init_audit():
+            return self._finish(False, "policy-init audit record failed",
+                                method=method, context=context)
         parsed, err = self._parse(target, scheme)
         if err:
             return self._finish(False, err, method=method, context=context)

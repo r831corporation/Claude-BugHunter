@@ -14,7 +14,9 @@
 
 # Engagement artifacts — NEVER commit
 # (these end up in your local working dirs but should not enter the repo)
+# engine audit trail + its HMAC key: security-sensitive, may live inside a repo dir
 evidence/
+security-audit.jsonl*
 *.har
 *.png
 *.jpg

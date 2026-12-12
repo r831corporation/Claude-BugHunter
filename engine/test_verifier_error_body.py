@@ -38,14 +38,10 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
-class _Scope:
-    def reject_reason(self, url):
-        return None
-
-
 class _PolicyScope:
     """Scope stub for AuthorizationPolicy: only the loopback literal is in scope."""
     name = "loopback-test"
+    in_scope = ["127.0.0.1"]
     out_of_scope = []
 
     def in_scope_host(self, host):
@@ -77,7 +73,9 @@ class StdlibFetchKeepsErrorBody(unittest.TestCase):
 
     def _run(self, vuln_class, request):
         f = {"vuln_class": vuln_class, "url": self.base + "/", "request": request}
-        verifier.capture_exchange(f, _Scope(), policy=self.policy)
+        # scope and policy must be the same engagement: capture_exchange refuses
+        # a mismatched pair before any request.
+        verifier.capture_exchange(f, self.policy.scope, policy=self.policy)
         verifier.corroborate(f)
         return f
 

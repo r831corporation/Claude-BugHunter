@@ -29,6 +29,8 @@ Hard rules:
 import re
 from urllib.parse import urljoin, urlparse, parse_qs
 
+from authorization import scope_is_bound
+
 MAX_BODY = 1024
 COVERED = {"lfi", "sqli", "open-redirect", "xss"}
 
@@ -237,7 +239,12 @@ def capture_exchange(finding, scope, policy=None, max_body=MAX_BODY):
     """Replay the finding's request once (read-only GET) via the central transport
     and store the real, redacted, truncated exchange. Mutates and returns
     `finding`. Never promotes. `policy` is the AuthorizationPolicy; fetch is always
-    `default_fetch` (transport-backed) — arbitrary fetch callables are not accepted."""
+    `default_fetch` (transport-backed) — arbitrary fetch callables are not accepted.
+    When both `scope` and `policy` are given, the policy must belong to that exact
+    scope — a mismatched pair is refused before any request."""
+    if not scope_is_bound(scope, policy):
+        finding["exchange"] = {"skipped": "scope-policy-mismatch", "replayed": False}
+        return finding
     parsed = parse_get(finding.get("request", ""), finding.get("url", ""))
     if parsed is None:
         finding["exchange"] = {"skipped": "non-idempotent-request"}

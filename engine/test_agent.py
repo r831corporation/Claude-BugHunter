@@ -1,67 +1,49 @@
-import json
-import subprocess
+"""agent.run_agent is unconditionally disabled: agent shell/MCP egress is not
+contained by AuthorizationPolicy, so there is no flag that re-enables it. These
+tests pin that contract plus the offline extract_json parser."""
+import inspect
 import unittest
-from unittest.mock import patch
 
 import agent
 
 
-class AgentResultTests(unittest.TestCase):
-    def run_result(self, returncode, **payload):
-        completed = subprocess.CompletedProcess(
-            args=["claude"], returncode=returncode,
-            stdout=json.dumps(payload), stderr="",
-        )
-        with patch.object(agent.subprocess, "run", return_value=completed):
-            # allow_unsafe_egress exercises the explicit unsafe path; the
-            # default remains disabled (asserted separately below).
-            return agent.run_agent("Synthetic task", allow_unsafe_egress=True)
+class RunAgentDisabledTests(unittest.TestCase):
+    def test_always_returns_live_agents_disabled(self):
+        for kwargs in ({}, {"skills_on": True}, {"model": "x"}, {"max_turns": 1}):
+            with self.subTest(kwargs=kwargs):
+                result = agent.run_agent("Synthetic task", **kwargs)
+                self.assertEqual(result["error"], "live-agents-disabled")
+                self.assertEqual(result["result"], "")
 
-    def test_live_agents_disabled_by_default(self):
-        with patch.object(agent.subprocess, "run") as run:
-            result = agent.run_agent("Synthetic task")
-        self.assertEqual(result["error"], "live-agents-disabled")
-        run.assert_not_called()
+    def test_no_unsafe_reactivation_parameters(self):
+        params = set(inspect.signature(agent.run_agent).parameters)
+        self.assertNotIn("allow_unsafe_egress", params)
+        self.assertNotIn("allow_mcp", params)
 
-    def test_cli_error_result_remains_retryable(self):
-        result = self.run_result(
-            1, is_error=True, subtype="error_max_turns", total_cost_usd=0.01,
-        )
-        self.assertEqual(result["error"], "error_max_turns")
-        self.assertEqual(result["cost_usd"], 0.01)
+    def test_module_has_no_subprocess_or_mcp_surface(self):
+        self.assertFalse(hasattr(agent, "subprocess"))
+        self.assertFalse(hasattr(agent, "MCP_CONFIG"))
+        self.assertFalse(hasattr(agent, "BURP_TOOLS"))
+        self.assertFalse(hasattr(agent, "SHELL_TOOLS"))
 
-    def test_nonzero_exit_with_success_shaped_output_is_an_error(self):
-        result = self.run_result(1, result="Partial output", is_error=False)
-        self.assertEqual(result["error"], "exit:1")
 
-    def test_api_error_with_zero_exit_is_an_error(self):
-        result = self.run_result(0, result="API error", is_error=True)
-        self.assertEqual(result["error"], "agent-error")
+class ExtractJsonTests(unittest.TestCase):
+    def test_fenced_block_preferred(self):
+        text = 'prose {"a": 1} more ```json\n[{"b": 2}]\n``` end'
+        self.assertEqual(agent.extract_json(text), [{"b": 2}])
 
-    def test_preserves_success_and_rate_limit_classification(self):
-        self.assertIsNone(self.run_result(0, result="Completed")["error"])
-        result = self.run_result(1, result="Usage limit reached", is_error=True)
-        self.assertEqual(result["error"], "rate-limited")
+    def test_unfenced_last_container_wins(self):
+        self.assertEqual(agent.extract_json('x {"a":1} y {"b":2}'), {"b": 2})
 
-    def test_verdict_that_mentions_a_usage_limit_is_not_a_rate_limit(self):
-        # A business-logic finding names the limit it bypassed. That answer is
-        # the agent's real work, not the CLI's own usage-limit message.
-        for evidence in ("coupon usage limit bypassed via race: 20/20 redemptions accepted",
-                         "no session limit enforced: 500 parallel sessions accepted"):
-            verdict = {"vulnerable": True, "severity": "high", "evidence": evidence}
-            reply = "Tested the endpoint.\n```json\n" + json.dumps(verdict) + "\n```"
-            result = self.run_result(0, result=reply, is_error=False, total_cost_usd=0.2)
-            self.assertIsNone(result["error"])
-            self.assertEqual(result["cost_usd"], 0.2)
-            self.assertEqual(agent.extract_json(result["result"]), verdict)
+    def test_no_json_returns_none(self):
+        self.assertIsNone(agent.extract_json("no json here"))
+        self.assertIsNone(agent.extract_json(""))
+        self.assertIsNone(agent.extract_json(None))
 
-    def test_cli_usage_limit_text_without_a_verdict_stays_rate_limited(self):
-        # The CLI can report its own limit in a success-shaped envelope.
-        result = self.run_result(0, result="Claude AI usage limit reached|1700000000", is_error=False)
-        self.assertEqual(result["error"], "rate-limited")
-        result = self.run_result(0, result="Session limit reached", is_error=True)
-        self.assertEqual(result["error"], "rate-limited")
-        # A run the CLI reports as failed is still its limit, whatever it printed first.
-        partial = '```json\n{"vulnerable": false}\n```\nUsage limit reached'
-        self.assertEqual(self.run_result(0, result=partial, is_error=True)["error"], "rate-limited")
-        self.assertEqual(self.run_result(1, result=partial, is_error=False)["error"], "rate-limited")
+    def test_verdict_after_garbled_brace_survives(self):
+        text = 'curl -d \'{"x":\' note ```json\n{"vulnerable": true}\n```'
+        self.assertEqual(agent.extract_json(text), {"vulnerable": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

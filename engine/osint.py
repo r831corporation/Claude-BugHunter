@@ -15,6 +15,7 @@ import re
 from urllib.parse import urljoin, urlparse
 
 import transport as T
+from authorization import scope_is_bound
 
 MAX_REDIRECTS = 5
 
@@ -83,7 +84,13 @@ def probe_hosts(hosts, log=print, scope=None, policy=None):
     PD httpx-toolkit/curl subprocesses are intentionally not used: their egress
     cannot be pinned to the authorized IP, so probing goes through transport.py.
     When `scope` is given, out-of-scope hosts are dropped before probing and
-    redirects are followed only within scope."""
+    redirects are followed only within scope. When both `scope` and `policy` are
+    given, the policy must belong to that exact scope — a mismatched pair is
+    refused before any request (fail closed)."""
+    if not scope_is_bound(scope, policy):
+        log("osint: scope/policy mismatch — refusing to probe "
+            "(policy belongs to a different engagement scope)")
+        return [], "denied"
     if scope is not None:
         hosts = [h for h in hosts if scope.in_scope_host(h)]
     allow = scope.in_scope_host if scope is not None else None
@@ -136,6 +143,10 @@ def enumeration_roots(scope):
 
 def osint(scope, log=print, max_probe=80, policy=None):
     """Return live in-scope targets [{host,url,status,server,title,tech}]."""
+    if not scope_is_bound(scope, policy):
+        log("osint: scope/policy mismatch — refusing to run "
+            "(policy belongs to a different engagement scope)")
+        return []
     apexes = enumeration_roots(scope)
     log(f"osint: apex domain(s): {', '.join(apexes) or '(none)'}")
 

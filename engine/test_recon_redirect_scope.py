@@ -18,12 +18,14 @@ import recon  # noqa: E402
 from scope import Scope  # noqa: E402
 
 
-def _loopback_policy():
-    """(AuthorizationPolicy, audit_path) covering only the local test server."""
+def _loopback_policy(scope=None):
+    """(AuthorizationPolicy, audit_path) covering only the local test server.
+    Pass the SAME scope object the caller filters with — a policy bound to a
+    different scope object is refused by the scope/policy binding guard."""
     fd, audit = tempfile.mkstemp(prefix="recon-audit-", suffix=".jsonl")
     os.close(fd)
-    return (authorization.AuthorizationPolicy(
-        scope=Scope(in_scope=["127.0.0.1"]), audit_path=audit), audit)
+    scope = scope or Scope(in_scope=["127.0.0.1"])
+    return (authorization.AuthorizationPolicy(scope=scope, audit_path=audit), audit)
 
 
 class WalkTests(unittest.TestCase):
@@ -143,7 +145,8 @@ class PruneRedirectTests(unittest.TestCase):
         self.srv = HTTPServer(("127.0.0.1", 0), _RedirectingParamHandler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
-        self.policy, audit = _loopback_policy()
+        self.scope = Scope(in_scope=["127.0.0.1"])
+        self.policy, audit = _loopback_policy(self.scope)
         self.addCleanup(lambda: os.unlink(audit))
 
     def tearDown(self):
@@ -151,10 +154,9 @@ class PruneRedirectTests(unittest.TestCase):
         self.srv.server_close()
 
     def test_prune_keeps_live_param_behind_in_scope_redirect(self):
-        scope = Scope(in_scope=["127.0.0.1"])
         items = [{"url": self.base + "/r?p=FUZZ", "param": "p", "method": "GET", "source": "x"}]
         kept = recon.prune_inert_params(items, log=lambda *a, **k: None,
-                                        scope=scope, policy=self.policy)
+                                        scope=self.scope, policy=self.policy)
         self.assertEqual(len(kept), 1, "a live param behind an in-scope redirect was pruned")
 
 
